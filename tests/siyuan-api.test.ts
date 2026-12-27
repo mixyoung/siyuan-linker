@@ -6,6 +6,9 @@ import {
     createDocWithMd,
     downloadExportArchive,
     downloadWorkspaceFile,
+    downloadWorkspaceFileIfExists,
+    readWorkspaceDirectoryIfExists,
+    resolveAssetPath,
     ensureNotebook,
     exportAllData,
     findBlockIdentityRows,
@@ -16,6 +19,7 @@ import {
     getHPathByID,
     moveDocById,
     normalizeAssetPath,
+    probeMirrorReads,
     readonlySql,
     readApiResponse,
     removeDocById,
@@ -28,6 +32,28 @@ import {
 } from "../src/siyuan-api";
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("read-only mirror compatibility", () => {
+    it.each([
+        ["/api/file/readDir", null, "Read directory data"],
+        ["/api/notebook/getEncryptedNotebookStatus", { boxes: [{}] }, "Check encrypted notebooks"],
+        ["/api/query/sql", [{ unrelated: 0 }], "Readonly SQL"],
+    ])("fails closed on a malformed %s response", async (badRoute, malformed, error) => {
+        const replies: Record<string, unknown> = {
+            "/api/query/sql": [{ linker_probe: 0 }],
+            "/api/file/readDir": [],
+            "/api/notebook/getEncryptedNotebookStatus": { boxes: [] },
+            [String(badRoute)]: malformed,
+        };
+        const fetchMock = vi.fn(async (route: string) => {
+            if (!(route in replies)) throw new Error("unexpected request");
+            return Response.json({ code: 0, data: replies[route] });
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        await expect(probeMirrorReads()).rejects.toThrow(String(error));
+        expect(fetchMock.mock.calls.map(([route]) => route).sort()).toEqual(Object.keys(replies).sort());
+    });
+});
 
 describe("readApiResponse", () => {
     it("returns data from a successful SiYuan response", async () => {
@@ -159,6 +185,82 @@ describe("exact mirror API wrappers", () => {
     ])("normalizes successful getDocumentAssets data", async (data, expected) => {
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data }), { status: 200 })));
         await expect(getDocumentAssets(id)).resolves.toEqual(expected);
+    });
+
+    it("retains native resource location parameters when requesting document assets", async () => {
+        const notebookId = "20240922091315-yy1vlf4";
+        const links = [`assets/paper.pdf?box=${notebookId}`, `assets/picture.png?dataPath=${notebookId}%2Fassets%2Fpicture.png`];
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: links }), { status: 200 }));
+        vi.stubGlobal("fetch", fetchMock);
+
+        await expect(getDocumentAssets(id)).resolves.toEqual(links.map((link) => `data/${link}`));
+        expect(fetchMock).toHaveBeenCalledWith("/api/asset/getDocAssets", expect.objectContaining({
+            body: JSON.stringify({ id, retainQueryStr: true }),
+        }));
+    });
+
+    it("uses native asset resolution and retains symlink metadata in directory reads", async () => {
+        const entries = [{ name: "picture.png", isDir: false, isSymlink: true, updated: 123 }];
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data: "C:\\workspace\\data\\assets\\picture.png" }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data: entries }), { status: 200 }));
+        vi.stubGlobal("fetch", fetchMock);
+        const target = { url: "https://example.com", token: "test-token" };
+        await expect(resolveAssetPath("assets/picture.png", target)).resolves.toBe("C:\\workspace\\data\\assets\\picture.png");
+        await expect(readWorkspaceDirectoryIfExists("data/assets", target)).resolves.toEqual(entries);
+        expect(fetchMock).toHaveBeenNthCalledWith(1, "https://example.com/api/asset/resolveAssetPath", expect.objectContaining({ body: JSON.stringify({ path: "assets/picture.png" }) }));
+        expect(fetchMock).toHaveBeenNthCalledWith(2, "https://example.com/api/file/readDir", expect.objectContaining({ body: JSON.stringify({ path: "data/assets" }) }));
+    });
+
+    it.each([403, 409, 500, -3, -1])("does not treat native directory error %s as an absent directory", async (code) => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code, msg: "blocked", data: null }), { status: 200 })));
+        await expect(readWorkspaceDirectoryIfExists("data/assets")).rejects.toThrow("blocked");
+    });
+
+    it("accepts only an explicit native 404 as an absent directory", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 404, data: null }), { status: 200 })));
+        await expect(readWorkspaceDirectoryIfExists("data/assets")).resolves.toBeNull();
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("proxy not found", { status: 404 })));
+        await expect(readWorkspaceDirectoryIfExists("data/assets")).rejects.toThrow("HTTP 404");
+        vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connection refused")));
+        await expect(readWorkspaceDirectoryIfExists("data/assets")).rejects.toThrow("network request failed");
+    });
+
+    it.each([null, {}, [{ name: "x", isDir: false, updated: 1 }], [{ name: "../x", isDir: false, isSymlink: false, updated: 1 }]])("rejects malformed directory metadata %j", async (data) => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data }), { status: 200 })));
+        await expect(readWorkspaceDirectoryIfExists("data/assets")).rejects.toThrow("invalid entry");
+    });
+
+    it.each([null, 42, ""])("rejects malformed native asset resolution %j", async (data) => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data }), { status: 200 })));
+        await expect(resolveAssetPath("assets/a.png")).rejects.toThrow("invalid physical path response");
+    });
+
+    it("does not downgrade resolver errors to missing resources", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: -1, msg: "access denied", data: {} }), { status: 200 })));
+        await expect(resolveAssetPath("assets/a.png")).rejects.toThrow("access denied");
+    });
+
+    it("keeps optional-file errors distinct from a missing annotation sidecar", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 404 }), { status: 202 })));
+        await expect(downloadWorkspaceFileIfExists("data/assets/a.pdf.sya")).resolves.toBeNull();
+        for (const response of [
+            new Response("proxy missing", { status: 404 }),
+            new Response(JSON.stringify({ code: 403, msg: "denied" }), { status: 202 }),
+            new Response("bad json", { status: 202 }),
+        ]) {
+            vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+            await expect(downloadWorkspaceFileIfExists("data/assets/a.pdf.sya")).rejects.toThrow();
+        }
+    });
+
+    it("validates directory paths before making a request", async () => {
+        const fetchMock = vi.fn();
+        vi.stubGlobal("fetch", fetchMock);
+        for (const path of ["../data", "data/../conf", "data//assets", "data/assets\\nested"]) {
+            await expect(readWorkspaceDirectoryIfExists(path)).rejects.toThrow("invalid workspace directory path");
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("rejects invalid getDocumentAssets data", async () => {

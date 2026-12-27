@@ -1,7 +1,6 @@
 import {
     assertNodeId,
     createDocWithMd,
-    downloadWorkspaceFile,
     downloadWorkspaceFileIfExists,
     findBlockIdentityRows,
     flushSqlQueue,
@@ -30,6 +29,17 @@ import {
     type MirrorDocumentSnapshot,
     type PendingMirrorOperation,
 } from "./mirror-types";
+import {
+    MirrorAssetAccess,
+    assertMappedAssetPlacement,
+    collectMirrorAssets,
+    logicalResourceMapper,
+    mappedResourceMapper,
+    mapDomResources,
+    mapResourceAttrs,
+    mapResourceIal,
+    preflightMirrorAssets,
+} from "./mirror-assets";
 import {
     assertPendingOperationOwnership,
     clearPendingAfterVerifiedRollback,
@@ -145,32 +155,35 @@ async function buildBaseline(
     dom: string,
     attrs: BlockAttrs,
     identityRows: Awaited<ReturnType<typeof getBlockIdentityRows>>,
-    assets: Array<{ path: string; sha256: string }>,
+    assets: Array<{ path: string; sha256: string; logicalPath?: string }>,
+    hashVersion = BASELINE_HASH_VERSION,
+    resourceMapper?: (link: string, annotation?: boolean) => string,
 ): Promise<MirrorDocumentBaseline> {
     // `updated` timestamps inside block IALs are kernel-managed per-instance
     // metadata, and `box` names the endpoint-local notebook container; both
     // legitimately differ between converged instances (and across a mapped
     // notebook pair), so they are excluded from the cross-instance hashes.
     const normalizedRows = [...identityRows]
-        .map((row) => ({ ...row, box: "", ial: normalizeIal(row.ial ?? "") }))
+        .map((row) => ({ ...row, box: "", ial: normalizeIal(resourceMapper ? mapResourceIal(row.ial ?? "", resourceMapper) : row.ial ?? "") }))
         .sort((left, right) => left.id.localeCompare(right.id));
-    const normalizedAttrs = comparableAttrs(attrs);
-    const normalizedAssets = assets.map(({ path: assetPath, sha256: assetSha256 }) => ({ path: assetPath, sha256: assetSha256 }))
+    const normalizedAttrs = comparableAttrs(resourceMapper ? mapResourceAttrs(attrs, resourceMapper) : attrs);
+    const normalizedAssets = assets.map((asset) => ({ path: asset.logicalPath ?? asset.path, sha256: asset.sha256 }))
         .sort((left, right) => left.path.localeCompare(right.path));
     const blockIds = normalizedRows.map(({ id }) => id).sort();
     if (!blockIds.includes(documentId)) blockIds.push(documentId);
     blockIds.sort();
     const [domSha256, identityRowsSha256, attrsSha256, assetsSha256] = await Promise.all([
-        sha256(normalizeDom(dom)), sha256(JSON.stringify(normalizedRows)), sha256(JSON.stringify(normalizedAttrs)), sha256(JSON.stringify(normalizedAssets)),
+        sha256(normalizeDom(resourceMapper ? mapDomResources(dom, resourceMapper) : dom)),
+        sha256(JSON.stringify(normalizedRows)), sha256(JSON.stringify(normalizedAttrs)), sha256(JSON.stringify(normalizedAssets)),
     ]);
     const logicalPath = logicalDocumentPath(path);
     // The fingerprint binds the logical (notebook-independent) path so the
     // same content under a mapped notebook hashes identically on both ends.
     const fingerprint = await sha256(JSON.stringify({
-        hashVersion: BASELINE_HASH_VERSION, logicalPath, hpath, domSha256, identityRowsSha256, attrsSha256, assetsSha256,
+        hashVersion, logicalPath, hpath, domSha256, identityRowsSha256, attrsSha256, assetsSha256,
     }));
     return {
-        hashVersion: BASELINE_HASH_VERSION,
+        hashVersion,
         documentId, notebookId, path, logicalPath, hpath, domSha256, identityRowsSha256, attrsSha256, assetsSha256, fingerprint,
         blockIds, assets: normalizedAssets,
     };
@@ -206,12 +219,14 @@ async function recaptureWrittenDocument(
     sourceSnapshot: MirrorDocumentSnapshot,
     destination: TargetConnection | undefined,
     staleDomHash: () => string | undefined | Promise<string | undefined>,
+    assetAccess?: MirrorAssetAccess,
 ): Promise<MirrorDocumentSnapshot> {
     const deadline = Date.now() + FINAL_VERIFICATION_TIMEOUT_MS;
     for (;;) {
-        const snapshot = await captureDocumentSnapshot(sourceSnapshot.documentId, destination);
+        assetAccess?.invalidateDirectories();
+        const snapshot = await captureDocumentSnapshot(sourceSnapshot.documentId, destination, assetAccess);
         if (snapshot.baseline.fingerprint === sourceSnapshot.baseline.fingerprint) return snapshot;
-        const staleHash = staleDomHash();
+        const staleHash = await staleDomHash();
         const stale = staleHash !== undefined && snapshot.baseline.domSha256 === staleHash;
         if (!stale || Date.now() > deadline) return snapshot;
         await flushSqlQueue(destination).catch(() => undefined);
@@ -219,8 +234,9 @@ async function recaptureWrittenDocument(
     }
 }
 
-export async function captureDocumentSnapshot(documentId: string, target?: TargetConnection): Promise<MirrorDocumentSnapshot> {
+export async function captureDocumentSnapshot(documentId: string, target?: TargetConnection, assetAccess?: MirrorAssetAccess): Promise<MirrorDocumentSnapshot> {
     assertNodeId(documentId, "document ID");
+    const access = assetAccess ?? new MirrorAssetAccess(target);
     // The kernel queues SQL index and tree-write work, so a snapshot taken
     // right after a write can transiently disagree with itself; flush first
     // and retry until DOM and indexed block rows agree.
@@ -233,16 +249,17 @@ export async function captureDocumentSnapshot(documentId: string, target?: Targe
             getDocumentLocation(documentId, target), getBlockDOM(documentId, target), getBlockAttrs(documentId, target),
             getHPathByID(documentId, target), getBlockIdentityRows(documentId, target), getDocumentAssets(documentId, target),
         ]);
-        const assets = await Promise.all([...assetPaths].sort().map(async (path) => {
-            const content = await downloadWorkspaceFile(path, target);
-            return { path, content, sha256: await sha256(content) };
-        }));
-        const baseline = await buildBaseline(documentId, location.notebookId, location.path, hpath, dom, attrs, identityRows, assets);
+        const { assets, references, legacyAssets } = await collectMirrorAssets(location, dom, attrs, identityRows, assetPaths, access, sha256);
+        const baseline = await buildBaseline(documentId, location.notebookId, location.path, hpath, dom, attrs, identityRows, assets,
+            BASELINE_HASH_VERSION, logicalResourceMapper(location, access));
+        const legacyBaseline = legacyAssets === undefined ? undefined
+            : await buildBaseline(documentId, location.notebookId, location.path, hpath, dom, attrs, identityRows, legacyAssets, 5);
         const domBlockIds = extractBlockIds(dom, documentId);
         if (sameStrings(domBlockIds, baseline.blockIds)) {
             return {
                 documentId, notebookId: location.notebookId, path: location.path, hpath, dom, attrs,
-                managedAttrs: filterManagedRootAttrs(attrs), identityRows, blockIds: baseline.blockIds, assets, baseline,
+                managedAttrs: filterManagedRootAttrs(attrs), identityRows, blockIds: baseline.blockIds, assets,
+                assetReferences: references, legacyBaseline, baseline,
             };
         }
         if (attempt >= SNAPSHOT_CONSISTENCY_ATTEMPTS) {
@@ -363,6 +380,7 @@ async function rollback(
     ownershipErrors: string[],
     assertOwnership: () => Promise<void>,
     destination?: TargetConnection,
+    assetAccess?: MirrorAssetAccess,
 ): Promise<RollbackResult> {
     const errors = [...ownershipErrors];
     const residualAssetPaths: string[] = [];
@@ -400,7 +418,8 @@ async function rollback(
                     continue;
                 }
             }
-            const restored = await captureDocumentSnapshot(item.before.documentId, destination);
+            assetAccess?.invalidateDirectories();
+            const restored = await captureDocumentSnapshot(item.before.documentId, destination, assetAccess);
             if (restored.baseline.fingerprint !== item.before.baseline.fingerprint) {
                 errors.push(`restore ${item.before.documentId}: inverse rollback fingerprint verification failed`);
             }
@@ -450,11 +469,9 @@ export interface ExactMirrorResult {
 
 export interface ExactMirrorOptions {
     /**
-     * Overwrite destination content for documents that have no usable
-     * baseline and currently differ from the source (first-sync conflicts,
-     * e.g. after re-pairing or a hashVersion migration). Must only be set
-     * after the user explicitly confirmed the destructive overwrite; the
-     * default stays a conservative before-write abort.
+     * Overwrite destination document content only when no common baseline
+     * exists. Hash-format migration and resource conflicts require their own
+     * proof and cannot be bypassed by first-sync adoption.
      */
     adoptFirstBaselineConflicts?: boolean;
 }
@@ -475,6 +492,7 @@ async function mirrorDocumentsExactUnlocked(
     const createdWrites: CreatedDocumentWrite[] = [];
     const assetWrites: CreatedAssetWrite[] = [];
     const ownershipErrors: string[] = [];
+    let destinationAssetAccess: MirrorAssetAccess | undefined;
 
     const verifyPendingOwnership = async (): Promise<void> => {
         if (!pendingPersisted || !pending) throw new Error("Mirror data mutation attempted without an owned bilateral pending operation");
@@ -482,7 +500,7 @@ async function mirrorDocumentsExactUnlocked(
     };
 
     const rollbackAndMaybeClearPending = async (): Promise<RollbackResult> => {
-        const result = await rollback(updatedWrites, createdWrites, assetWrites, ownershipErrors, verifyPendingOwnership, destination);
+        const result = await rollback(updatedWrites, createdWrites, assetWrites, ownershipErrors, verifyPendingOwnership, destination, destinationAssetAccess);
         if (!result.failures.length && pendingPersisted && pending) {
             try { await clearPendingAfterVerifiedRollback(pending, source, destination); }
             catch (error) { result.failures.push(`clear pending operation: ${errorText(error)}`); }
@@ -503,6 +521,11 @@ async function mirrorDocumentsExactUnlocked(
             (status.sourceRecord.notebookMappings ?? []).map((mapping) => [mapping.localNotebookId, mapping.remoteNotebookId]),
         );
         const mapNotebook = (sourceNotebookId: string): string => notebookMap.get(sourceNotebookId) ?? sourceNotebookId;
+        const inverseNotebookMap = new Map([...notebookMap].map(([sourceId, destinationId]) => [destinationId, sourceId]));
+        const canonicalSourceNotebook = (id: string) => [id, mapNotebook(id)].sort()[0];
+        const canonicalDestinationNotebook = (id: string) => [id, inverseNotebookMap.get(id) ?? id].sort()[0];
+        const sourceAssetAccess = new MirrorAssetAccess(source, allowedNotebooks, canonicalSourceNotebook);
+        destinationAssetAccess = new MirrorAssetAccess(destination, new Set([...allowedNotebooks].map(mapNotebook)), canonicalDestinationNotebook);
         const destinationNotebooks = await listNotebooks(destination);
         const destinationNotebookMap = new Map(destinationNotebooks.map((notebook) => [notebook.id, notebook]));
         const required = new Map<string, { documentId: string; path: string; parentId: string; depth: number; selected: boolean }>();
@@ -526,7 +549,7 @@ async function mirrorDocumentsExactUnlocked(
         }
         const sourceSnapshots = new Map<string, MirrorDocumentSnapshot>();
         for (const entry of [...required.values()].sort((left, right) => left.depth - right.depth)) {
-            const snapshot = await captureDocumentSnapshot(entry.documentId, source);
+            const snapshot = await captureDocumentSnapshot(entry.documentId, source, sourceAssetAccess);
             if (snapshot.path !== entry.path) throw new Error(`Exact mirror source path changed during preflight for ${entry.documentId}`);
             if (hasAttributeView(snapshot)) throw new Error(`Exact mirror does not support attribute-view-bound document ${entry.documentId}`);
             sourceSnapshots.set(entry.documentId, snapshot);
@@ -563,15 +586,21 @@ async function mirrorDocumentsExactUnlocked(
         const firstSyncConflicts: string[] = [];
         for (const entry of required.values()) {
             if (!entry.selected || !existingIds.has(entry.documentId)) continue;
-            const snapshot = await captureDocumentSnapshot(entry.documentId, destination);
+            const snapshot = await captureDocumentSnapshot(entry.documentId, destination, destinationAssetAccess);
             destinationSnapshots.set(entry.documentId, snapshot);
-            // Baselines computed by older plugin versions used different
-            // fingerprint inputs; treat them as absent and require adoption.
             const storedBaseline = status.sourceRecord.baselines[entry.documentId];
-            const usableBaseline = storedBaseline?.hashVersion === BASELINE_HASH_VERSION ? storedBaseline : undefined;
-            const classification = classifyThreeWay(sourceSnapshots.get(entry.documentId)!.baseline, snapshot.baseline, usableBaseline);
+            const sourceSnapshot = sourceSnapshots.get(entry.documentId)!;
+            let classification: MirrorConflictClassification;
+            if (!storedBaseline || storedBaseline.hashVersion === BASELINE_HASH_VERSION) {
+                classification = classifyThreeWay(sourceSnapshot.baseline, snapshot.baseline, storedBaseline);
+            } else {
+                if (storedBaseline.hashVersion > BASELINE_HASH_VERSION) throw new Error(`Exact mirror unsupported newer baseline for ${entry.documentId}`);
+                if (sourceSnapshot.baseline.fingerprint === snapshot.baseline.fingerprint) classification = "converged";
+                else if (storedBaseline.hashVersion === 5 && snapshot.legacyBaseline?.fingerprint === storedBaseline.fingerprint) classification = "source-changed";
+                else throw new Error(`Exact mirror old baseline v${storedBaseline.hashVersion} for ${entry.documentId} cannot prove the destination unchanged; first-sync adoption cannot bypass migration`);
+            }
             if (classification === "destination-changed" || classification === "conflict") {
-                if (classification === "conflict" && !usableBaseline) {
+                if (classification === "conflict" && !storedBaseline) {
                     // No baseline: destination may legitimately hold the last
                     // interrupted write. Never overwrite silently; report so
                     // the UI can offer an explicit source-authoritative adopt.
@@ -587,21 +616,16 @@ async function mirrorDocumentsExactUnlocked(
                 { state: "before-write", cause: "first-sync content conflict without baseline", firstSyncConflicts },
             );
         }
-        const sourceAssets = new Map<string, { content: Blob; sha256: string }>();
-        for (const entry of required.values()) {
-            if (!entry.selected && !missingIds.has(entry.documentId)) continue;
-            for (const asset of sourceSnapshots.get(entry.documentId)!.assets) {
-                const previous = sourceAssets.get(asset.path);
-                if (previous && previous.sha256 !== asset.sha256) throw new Error(`Exact mirror source asset hash conflict: ${asset.path}`);
-                sourceAssets.set(asset.path, asset);
-            }
-        }
-        const assetsToCreate = new Map<string, { content: Blob; sha256: string }>();
-        for (const [path, sourceAsset] of sourceAssets) {
-            const destinationAsset = await downloadWorkspaceFileIfExists(path, destination);
-            if (!destinationAsset) assetsToCreate.set(path, sourceAsset);
-            else if (await sha256(destinationAsset) !== sourceAsset.sha256) throw new Error(`Exact mirror destination asset hash conflict: ${path}`);
-        }
+        const snapshotsToWrite = [...required.values()]
+            .filter((entry) => entry.selected || missingIds.has(entry.documentId))
+            .map((entry) => sourceSnapshots.get(entry.documentId)!);
+        const assetsToCreate = await preflightMirrorAssets(snapshotsToWrite, sourceAssetAccess, destinationAssetAccess, mapNotebook, sha256);
+        const expectedWrites = new Map(snapshotsToWrite.map((snapshot) => {
+            const mapper = mappedResourceMapper(snapshot, sourceAssetAccess, mapNotebook);
+            const dom = mapDomResources(snapshot.dom, mapper);
+            const attrs = mapResourceAttrs(snapshot.attrs, mapper);
+            return [snapshot.documentId, { ...snapshot, dom, attrs, managedAttrs: filterManagedRootAttrs(attrs) }];
+        }));
         operationId = crypto.randomUUID();
         pending = {
             operationId, pairId: status.sourceRecord.pairId, sourceWorkspaceId: status.sourceIdentity.workspaceId,
@@ -615,6 +639,13 @@ async function mirrorDocumentsExactUnlocked(
             assetWrites.push(intended);
             try {
                 await verifyPendingOwnership();
+                destinationAssetAccess.invalidateDirectories();
+                await destinationAssetAccess.checkFile(path, sourceAsset.location, true);
+                const current = await downloadWorkspaceFileIfExists(path, destination);
+                if (current) {
+                    if (await sha256(current) !== sourceAsset.sha256) throw new Error(`Exact mirror resource changed before write: ${path}`);
+                    continue;
+                }
                 await writeFile(path, sourceAsset.content, destination);
                 intended.confirmed = true;
             } catch (error) {
@@ -629,7 +660,8 @@ async function mirrorDocumentsExactUnlocked(
             const mappedNotebookId = mapNotebook(snapshot.notebookId);
             const intended: CreatedDocumentWrite = {
                 documentId: entry.documentId, notebookId: mappedNotebookId, path: remapNotebookPrefix(entry.path, mappedNotebookId), depth: entry.depth,
-                expectedDom: snapshot.dom, expectedAttrs: snapshot.managedAttrs, createConfirmed: false, domApplied: false, attrsApplied: false,
+                expectedDom: expectedWrites.get(entry.documentId)!.dom, expectedAttrs: expectedWrites.get(entry.documentId)!.managedAttrs,
+                createConfirmed: false, domApplied: false, attrsApplied: false,
             };
             createdWrites.push(intended);
             try {
@@ -648,7 +680,7 @@ async function mirrorDocumentsExactUnlocked(
         }
         for (const entry of [...required.values()].sort((left, right) => left.depth - right.depth)) {
             if (!entry.selected && !missingIds.has(entry.documentId)) continue;
-            const expected = sourceSnapshots.get(entry.documentId)!;
+            const expected = expectedWrites.get(entry.documentId)!;
             const before = destinationSnapshots.get(entry.documentId);
             const created = createdWrites.find((item) => item.documentId === entry.documentId);
             let updated: UpdatedDocumentWrite | undefined;
@@ -699,10 +731,12 @@ async function mirrorDocumentsExactUnlocked(
             const sourceSnapshot = sourceSnapshots.get(entry.documentId)!;
             const destinationSnapshot = await recaptureWrittenDocument(sourceSnapshot, destination, () => {
                 const created = createdWrites.find((item) => item.documentId === entry.documentId);
-                if (created) return created.placeholderDom ? sha256(normalizeDom(created.placeholderDom)) : undefined;
+                if (created) return created.placeholderDom
+                    ? sha256(normalizeDom(mapDomResources(created.placeholderDom, logicalResourceMapper({ notebookId: created.notebookId, path: created.path }, destinationAssetAccess!))))
+                    : undefined;
                 const updated = updatedWrites.find((item) => item.before.documentId === entry.documentId);
                 return updated ? updated.before.baseline.domSha256 : undefined;
-            });
+            }, destinationAssetAccess);
             // The logical fingerprint proves content convergence; the physical
             // placement must still be asserted separately so a document that
             // ended up in the wrong (even mapped) container fails verification
@@ -713,6 +747,7 @@ async function mirrorDocumentsExactUnlocked(
                 throw new Error(`Exact mirror final verification: ${entry.documentId} resides at ${destinationSnapshot.notebookId}:${destinationSnapshot.path} but was expected at ${expectedNotebookId}:${expectedPath}`);
             }
             assertCommonSnapshot(sourceSnapshot, destinationSnapshot);
+            assertMappedAssetPlacement(sourceSnapshot, destinationSnapshot, mapNotebook);
             baselines[entry.documentId] = destinationSnapshot.baseline;
         }
         try {

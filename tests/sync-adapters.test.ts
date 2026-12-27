@@ -3,12 +3,18 @@ import {
     ancestorEntries,
     buildLogicalPath,
     collectDescendantIds,
+    getDocumentTreeIds,
     DocumentScopeAdapter,
     NotebookScopeAdapter,
     WorkspaceScopeAdapter,
 } from "../src/sync-adapters";
+import type { TargetConnection } from "../src/siyuan-api";
 
-const files = vi.hoisted(() => new Map<string, Map<string, string>>());
+type DocRow = { id: string; parent_id: string; root_id: string; box: string; path: string; hpath: string };
+const documentRow = (id: string, path = `/${id}.sy`): DocRow => ({
+    id, parent_id: "", root_id: id, box: "nb-1", path, hpath: "/Doc",
+});
+
 const api = vi.hoisted(() => ({
     getDocumentLocation: vi.fn(async (docId: string) => ({
         notebookId: "nb-1",
@@ -22,7 +28,7 @@ const api = vi.hoisted(() => ({
     ]),
     getDocumentAssets: vi.fn(async () => []),
     listNotebooks: vi.fn(async () => [{ id: "nb-1", name: "Notebook 1" }]),
-    readonlySql: vi.fn(async () => []),
+    readonlySql: vi.fn(async (_statement: string, _target?: TargetConnection): Promise<Array<Record<string, unknown>>> => []),
     downloadWorkspaceFile: vi.fn(async () => new Blob([""])),
     downloadWorkspaceFileIfExists: vi.fn(async () => null),
     readWorkspaceIdentity: vi.fn(async () => ({ schemaVersion: 1, workspaceId: "ws-1", createdAt: "2026-09-07" })),
@@ -45,6 +51,29 @@ vi.mock("../src/siyuan-api", async (importOriginal) => {
         ...actual,
         ...api,
     };
+});
+
+function mockNotebookRows(sourceRows: DocRow[], destinationRows = sourceRows, pageSize = 512) {
+    api.readonlySql.mockImplementation(async (statement, target) => {
+        const notebookId = /box = '([^']+)'/.exec(statement)?.[1];
+        const rows = (target ? destinationRows : sourceRows)
+            .filter((row) => row.box === notebookId)
+            .sort((left, right) => left.id.localeCompare(right.id));
+        if (statement.includes("COUNT(*)")) return [{ count: rows.length }];
+        const cursor = /id > '([^']+)'/.exec(statement)?.[1] ?? "";
+        const limit = Number(/LIMIT (\d+)/.exec(statement)?.[1] ?? 64);
+        return rows.filter((row) => row.id > cursor).slice(0, Math.min(limit, pageSize));
+    });
+}
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    mockNotebookRows([]);
+    api.getDocumentLocation.mockImplementation(async (docId: string) => ({ notebookId: "nb-1", path: `data/nb-1/${docId}.sy` }));
+    api.getBlockDOM.mockImplementation(async (docId: string) => `<div data-node-id="${docId}">Hello</div>`);
+    api.getBlockIdentityRows.mockImplementation(async (docId: string) => [
+        { ...documentRow(docId), type: "d", subtype: "", ial: "" },
+    ]);
 });
 
 describe("sync adapters utilities", () => {
@@ -81,18 +110,158 @@ describe("sync adapters utilities", () => {
         });
     });
 
-    it("collectDescendantIds traverses tree to gather all descendants", () => {
-        const rows = [
-            { id: "root", parent_id: "", root_id: "root", box: "nb-1", path: "/root.sy", hpath: "/Root" },
-            { id: "child-1", parent_id: "root", root_id: "root", box: "nb-1", path: "/root/child-1.sy", hpath: "/Root/C1" },
-            { id: "child-2", parent_id: "root", root_id: "root", box: "nb-1", path: "/root/child-2.sy", hpath: "/Root/C2" },
-            { id: "grandchild-1", parent_id: "child-1", root_id: "root", box: "nb-1", path: "/root/child-1/grandchild-1.sy", hpath: "/Root/C1/GC1" },
-            { id: "other", parent_id: "", root_id: "other", box: "nb-1", path: "/other.sy", hpath: "/Other" },
-        ];
+    describe("collectDescendantIds", () => {
+        const root = "20261004233450-root001";
+        const child = "20261004233450-child01";
+        const sibling = "20261004233450-child02";
+        const grandchild = "20261004233450-grand01";
+        const other = "20261004233450-other01";
+        const row = (id: string, path: string, box = "nb-1") => ({
+            id, parent_id: "", root_id: id, box, path, hpath: "/Same title",
+        });
 
-        const descendants = collectDescendantIds("root", rows);
-        expect(descendants).toEqual(["child-1", "child-2", "grandchild-1"]);
-        expect(descendants).not.toContain("other");
+        it("collects children and grandchildren from real document paths with empty parent_id", () => {
+            const rows = [
+                row(root, `/${root}.sy`),
+                row(child, `/${root}/${child}.sy`),
+                row(sibling, `/${root}/${sibling}.sy`),
+                row(grandchild, `/${root}/${child}/${grandchild}.sy`),
+                row(other, `/${other}.sy`),
+            ];
+            expect(collectDescendantIds(root, rows)).toEqual([child, sibling, grandchild]);
+        });
+
+        it("uses the full root path and notebook, not titles or block parent_id", () => {
+            const rows = [
+                row(other, `/${other}.sy`),
+                row(root, `/${other}/${root}.sy`),
+                row(child, `/${other}/${root}/${child}.sy`),
+                row(grandchild, `/${other}/${root}/${child}/${grandchild}.sy`),
+                { ...row(sibling, `/${other}/${sibling}.sy`), parent_id: root },
+                row("20261004233450-other02", `/${root}/20261004233450-other02.sy`),
+                row("20261004233450-other03", `/${other}/${root}/20261004233450-other03.sy`, "nb-2"),
+            ];
+            expect(collectDescendantIds(root, rows)).toEqual([child, grandchild]);
+        });
+
+        it("orders parents before descendants and deduplicates unordered input", () => {
+            const rows = [
+                row(grandchild, `/${root}/${child}/${grandchild}.sy`),
+                row(sibling, `/${root}/${sibling}.sy`),
+                row(root, `/${root}.sy`),
+                row(child, `/${root}/${child}.sy`),
+                row(child, `/${root}/${child}.sy`),
+            ];
+            expect(collectDescendantIds(root, rows)).toEqual([child, sibling, grandchild]);
+        });
+
+        it("returns no descendants for an indexed leaf document", () => {
+            expect(collectDescendantIds(root, [row(root, `/${root}.sy`)])).toEqual([]);
+        });
+
+        it("rejects a missing or ambiguous root rather than silently returning an empty tree", () => {
+            expect(() => collectDescendantIds(root, [])).toThrow(/root document/i);
+            const rootRow = row(root, `/${root}.sy`);
+            expect(() => collectDescendantIds(root, [rootRow, { ...rootRow, box: "nb-2" }]))
+                .toThrow(/root document/i);
+        });
+
+        it("rejects unusable document paths rather than omitting unknown descendants", () => {
+            expect(() => collectDescendantIds(root, [row(root, `/${root}.sy`), row(child, "")]))
+                .toThrow(/document path/i);
+            expect(() => collectDescendantIds(root, [row(root, `/${root}.sy`), row(child, `/${root}/${other}.sy`)]))
+                .toThrow(/document path/i);
+        });
+    });
+});
+
+describe("getDocumentTreeIds", () => {
+    const root = "20261004233450-root001";
+    const child = "20261004233450-child01";
+    const grandchild = "20261004233450-grand01";
+    const tree = [
+        documentRow(root),
+        documentRow(child, `/${root}/${child}.sy`),
+        documentRow(grandchild, `/${root}/${child}/${grandchild}.sy`),
+    ];
+
+    it("returns the current document and its full path-based subtree", async () => {
+        mockNotebookRows(tree);
+        await expect(getDocumentTreeIds(root)).resolves.toEqual([root, child, grandchild]);
+    });
+
+    it("reads every page beyond the kernel's default search limit, including short pages", async () => {
+        const children = Array.from({ length: 130 }, (_, index) => {
+            const id = `20261004233450-${String(index).padStart(7, "0")}`;
+            return documentRow(id, `/${root}/${id}.sy`);
+        });
+        mockNotebookRows([documentRow(root), ...children], undefined, 64);
+
+        await expect(getDocumentTreeIds(root)).resolves.toEqual([root, ...children.map((row) => row.id)]);
+        const statements = api.readonlySql.mock.calls.map(([statement]) => statement);
+        const pages = statements.filter((statement) => !statement.includes("COUNT(*)"));
+        expect(pages).toHaveLength(4);
+        expect(pages.every((statement) => statement.includes("ORDER BY id LIMIT 512"))).toBe(true);
+        expect(pages.slice(1).every((statement) => statement.includes("AND id > '"))).toBe(true);
+        expect(statements.filter((statement) => statement.includes("COUNT(*)"))).toHaveLength(2);
+    });
+
+    it("preserves the endpoint for location and every enumeration query", async () => {
+        const remote = { url: "https://remote" };
+        mockNotebookRows([], tree);
+        await expect(getDocumentTreeIds(root, remote)).resolves.toEqual([root, child, grandchild]);
+        expect(api.getDocumentLocation).toHaveBeenCalledWith(root, remote);
+        expect(api.readonlySql.mock.calls.every(([, target]) => target === remote)).toBe(true);
+    });
+
+    it("rejects an unsafe notebook ID before issuing SQL", async () => {
+        api.getDocumentLocation.mockResolvedValueOnce({ notebookId: "bad'notebook", path: `data/bad/${root}.sy` });
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/Invalid notebook ID/);
+        expect(api.readonlySql).not.toHaveBeenCalled();
+    });
+
+    it("rejects missing roots and roots moved since the location lookup", async () => {
+        mockNotebookRows([]);
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/root document.*missing/i);
+        mockNotebookRows([documentRow(root, `/${child}/${root}.sy`)]);
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/moved during enumeration/);
+    });
+
+    it("propagates a later page failure rather than returning the partial tree", async () => {
+        api.readonlySql.mockImplementation(async (statement) => {
+            if (statement.includes("COUNT(*)")) return [{ count: 2 }];
+            if (statement.includes("id >")) throw new Error("second page unavailable");
+            return [documentRow(root)];
+        });
+        await expect(getDocumentTreeIds(root)).rejects.toThrow("second page unavailable");
+    });
+
+    it("rejects pagination that does not advance", async () => {
+        api.readonlySql.mockImplementation(async (statement) =>
+            statement.includes("COUNT(*)") ? [{ count: 2 }] : [documentRow(root)]);
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/pagination did not advance/);
+    });
+
+    it("rejects count drift and incomplete indexes", async () => {
+        let countCalls = 0;
+        api.readonlySql.mockImplementation(async (statement) => {
+            if (statement.includes("COUNT(*)")) return [{ count: ++countCalls }];
+            return statement.includes("id >") ? [] : [documentRow(root)];
+        });
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/document count changed/);
+
+        api.readonlySql.mockImplementation(async (statement) => {
+            if (statement.includes("COUNT(*)")) return [{ count: 2 }];
+            return statement.includes("id >") ? [] : [documentRow(root)];
+        });
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/index is incomplete/);
+    });
+
+    it("rejects malformed counts and document rows", async () => {
+        api.readonlySql.mockResolvedValueOnce([{ count: null }]);
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/invalid document count/);
+        mockNotebookRows([{ ...documentRow(root), root_id: child }]);
+        await expect(getDocumentTreeIds(root)).rejects.toThrow(/invalid document row/);
     });
 });
 
@@ -118,19 +287,13 @@ describe("DocumentScopeAdapter", () => {
         const destOnlyId = "20260904120000-chld002";
         const remote = { url: "http://remote" };
 
-        api.readonlySql.mockImplementation(async (_stmt: string, target?: { url?: string }) => {
-            if (!target) return [];
-            return [
-                { id: rootId, parent_id: "", root_id: rootId, box: "nb-1", path: `/${rootId}.sy`, hpath: "/Root" },
-                { id: localChild, parent_id: rootId, root_id: localChild, box: "nb-1", path: `/${rootId}/${localChild}.sy`, hpath: "/Root/C1" },
-                { id: destOnlyId, parent_id: rootId, root_id: destOnlyId, box: "nb-1", path: `/${rootId}/${destOnlyId}.sy`, hpath: "/Root/C2" },
-            ];
-        });
-        api.getDocumentLocation.mockImplementation(async (docId: string) => ({ notebookId: "nb-1", path: `data/nb-1/${docId}.sy` }));
-        api.getBlockDOM.mockImplementation(async (docId: string) => `<div data-node-id="${docId}">Hello</div>`);
-        api.getBlockIdentityRows.mockImplementation(async (docId: string) => [
-            { id: docId, parent_id: "", root_id: docId, box: "nb-1", path: `/${docId}.sy`, hpath: `/${docId}`, type: "d", subtype: "", ial: "" },
-        ]);
+        const sourceRows = [documentRow(rootId), documentRow(localChild, `/${rootId}/${localChild}.sy`)];
+        const destinationRows = [...sourceRows, documentRow(destOnlyId, `/${rootId}/${destOnlyId}.sy`)];
+        mockNotebookRows(sourceRows, destinationRows);
+        api.getDocumentLocation.mockImplementation(async (docId: string) => ({
+            notebookId: "nb-1",
+            path: `data/nb-1${destinationRows.find((row) => row.id === docId)!.path}`,
+        }));
 
         const adapter = new DocumentScopeAdapter(
             undefined,

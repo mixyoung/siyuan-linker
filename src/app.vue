@@ -12,7 +12,7 @@
           {{ option.name }}
         </option>
       </select>
-      <button class="action-button refresh-button" :disabled="loading" @click="refresh">
+      <button class="action-button refresh-button" :disabled="loading" @click="refresh(true)">
         {{ plugin.i18n.refresh }}
       </button>
     </div>
@@ -109,14 +109,7 @@ export default defineComponent({
       return this.pairingStatus.state === "ready" && this.pairingStatus.valid && !this.pairingStatus.pending;
     },
     pairingStatusLabel(): string {
-      if (this.pairingStatus.state === "loading") return this.plugin.i18n.pairingStateLoading;
-      if (this.pairingStatus.state === "unknown") return this.plugin.i18n.pairingStateUnknown;
-      if (this.pairingStatus.pending) return this.plugin.i18n.pairingStatePending;
-      if (this.pairingStatus.valid) return this.plugin.i18n.pairingStateValid;
-      if (this.pairingStatus.sourceRecord || this.pairingStatus.destinationRecord) {
-        return this.plugin.i18n.pairingStateMismatch;
-      }
-      return this.plugin.i18n.pairingStateNotPaired;
+      return this.plugin.pairingStateLabel(this.pairingStatus);
     },
     pairingDetail(): string {
       const pairId = this.pairingStatus.sourceRecord?.pairId ?? this.pairingStatus.destinationRecord?.pairId;
@@ -127,10 +120,16 @@ export default defineComponent({
       if (this.pairingStatus.reasons.length) {
         details.push(this.pairingStatus.reasons.join("; "));
       }
+      if (this.exactMode && this.pairingUsable && this.selectedNotebookId && !this.selectedMapped) {
+        details.push(this.plugin.i18n.selectedNotebookNotMapped);
+      }
       return details.join(" · ");
     },
+    selectedMapped(): boolean {
+      return this.pairingStatus.allowedDestinationNotebookIds?.includes(this.selectedNotebookId) ?? false;
+    },
     canPull(): boolean {
-      return !this.pulling && (!this.exactMode || this.pairingUsable);
+      return !this.pulling && (!this.exactMode || (this.pairingUsable && this.selectedMapped));
     },
   },
   async mounted() {
@@ -154,13 +153,15 @@ export default defineComponent({
     shortId(value: string): string {
       return value.length > 8 ? `${value.slice(0, 8)}…` : value;
     },
-    async refresh() {
+    async refresh(checkPairing = false) {
       this.loading = true;
       this.error = "";
       this.selectedDocuments = [];
       try {
         const target = this.plugin.getTargetConnection();
-        this.notebooks = await listNotebooks(target);
+        // Target changes already trigger a pairing refresh in the plugin.
+        const [notebooks] = await Promise.all([listNotebooks(target), checkPairing && this.plugin.refreshPairingStatus()]);
+        this.notebooks = notebooks;
         if (!this.notebooks.some((item) => item.id === this.selectedNotebookId)) {
           this.selectedNotebookId = this.notebooks[0]?.id ?? "";
         }

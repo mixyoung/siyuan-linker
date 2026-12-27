@@ -23,13 +23,19 @@ Before any exact transfer, the plugin verifies lineage on both ends. It then per
 
 Exact-ID mirror currently:
 
-- requires exactly matching SiYuan versions; the destination notebook is chosen from the notebook IDs recorded at pairing time, or from an explicit mapping created afterwards (see Pairing workflow);
+- Supports different SiYuan versions starting at 3.8.2 on both sides. Connection validation checks block index queries, workspace directory reads and encrypted notebook status on both kernels. Exact transfers repeat these checks and stop on failure without falling back to one-time copy.
+- Only mappings whose notebooks exist on both sides can be used. Pairing records common notebook IDs. Explicit mappings can link different IDs (see Pairing workflow). If some mappings are missing, the others remain usable. If none remain, check the missing notebook or create a mapping for another notebook. The plugin keeps previous baselines and never relinks notebooks by name.
 - supports selected documents and any missing ancestor documents needed to preserve the path;
 - keeps already-existing, unselected ancestors unchanged;
+- collects ordinary global, notebook-local and document-local assets, including existing PDF `.sya` annotation sidecars; maps physical paths and functional `box` / `dataPath` references across notebook IDs without rewriting text, code examples or document/block IDs;
+- aborts before content writes on same-path byte conflicts, same-name location conflicts, extra destination PDF annotations, symlinks and unverified directory/HTML bundles, widgets or custom emoji dependencies; document adoption never authorizes resource overwrite or deletion;
+- uses v6 logical resource fingerprints; v5 migration requires proof of unchanged destination content and conflict-free new dependencies, or full current-format convergence; unprovable older baselines stop before writes and cannot be bypassed with first-sync adoption;
 - rejects encrypted notebooks and documents bound to attribute views;
 - does not support document renames or document moves; notebooks are never remapped automatically and require an explicit **Create and map notebook on target** mapping;
 - aborts rather than merges when the destination has independently changed;
 - reloads the destination file tree after a verified write when the kernel permits it.
+
+SiYuan 3.9.1 and 3.8.12 each passed as source and destination in two disposable workspaces. The tests covered document trees, document and block IDs, a text attachment, custom attributes, conflicts and missing notebooks. Other version combinations, the PDF annotation UI and installed-plugin buttons still require separate verification. The plugin does not automatically transfer referenced documents outside the selection. Preserving IDs and verifying assets cannot guarantee complete references.
 
 **First transfer without a baseline is conservative:** if a destination document with the same ID already exists, it is accepted only when its complete fingerprint already matches the source. Otherwise the transfer is treated as a conflict. A shared baseline is recorded only after both ends verify the same final state. When the plugin reports this first-sync conflict, it offers an explicit, confirmed overwrite of the affected documents with the source version (adopt-source) to rebuild the baseline; with a baseline recorded, destination-side edits still abort as conflicts.
 
@@ -41,7 +47,7 @@ The native archive can be broader than the visible selection. Depending on sourc
 
 ### Full-data transfer
 
-Full push and pull always use SiYuan's native all-data archive, independently of the selected note transfer mode. They do not create pairing and are not exact-ID mirror operations. Use them only for backed-up, empty, or disposable destination workspaces: import can overwrite or mix data, and a failure can leave partial writes.
+Full push and pull still require matching SiYuan versions and always use SiYuan's native all-data archive, independently of the selected note transfer mode. They do not create pairing. Use them only for backed-up, empty, or disposable destination workspaces. Import can overwrite or mix data, and a failure can leave partial writes.
 
 ## Mirror lineage
 
@@ -81,7 +87,7 @@ The former persisted `preserveIds` checkbox is migrated to the transfer-mode sel
 ## Usage
 
 - **Push current note:** open a document, select the bidirectional-arrow toolbar item, and choose Push current note.
-- **Pull selected notes:** open the Remote notes dock, choose a notebook and documents, then select Pull notes. The dock shows active target, mode, and pairing state. In Exact-ID mirror mode the pull button is disabled until pairing is valid and has no pending operation.
+- To **pull selected notes**, open the Remote notes dock, choose a notebook and documents, then select Pull notes. The dock shows active target, mode, and pairing state. Exact-ID pull requires a usable mapping for the selected remote notebook and no pending operation. Select Refresh to check mappings again.
 - **Full push/pull:** use the corresponding plugin setting only for a one-time native archive migration.
 
 ## Limitations and safety model

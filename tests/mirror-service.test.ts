@@ -14,6 +14,8 @@ const api = vi.hoisted(() => ({
     getBlockDOM: vi.fn(),
     getBlockIdentityRows: vi.fn(),
     getDocumentAssets: vi.fn(),
+    resolveAssetPath: vi.fn(),
+    readWorkspaceDirectoryIfExists: vi.fn(),
     getDocumentLocation: vi.fn(),
     getHPathByID: vi.fn(),
     isEncryptedNotebook: vi.fn(),
@@ -79,6 +81,14 @@ beforeEach(() => {
         { id: childId, parent_id: id, root_id: id, box: "box", path: `/${id}.sy`, hpath: "/Doc", type: "p", subtype: "", ial: "" },
     ]);
     api.getDocumentAssets.mockResolvedValue([]);
+    api.resolveAssetPath.mockImplementation(async (link: string) => `/workspace/data/${link.replace(/^\/?(?:data\/)?/, "").split("?")[0]}`);
+    api.readWorkspaceDirectoryIfExists.mockImplementation(async (path: string) => {
+        const entry = (name: string, isDir = false) => ({ name, isDir, isSymlink: false });
+        if (path === "data") return [entry("assets", true), entry("box", true)];
+        if (path === "data/assets") return ["picture.png", "shared.bin", "paper.pdf", "paper.pdf.sya", "example.png"].map((name) => entry(name));
+        if (path === "data/box") return [];
+        return null;
+    });
     api.findBlockIdentityRows.mockResolvedValue([]);
     api.downloadWorkspaceFileIfExists.mockResolvedValue(null);
     api.createDocWithMd.mockResolvedValue(id);
@@ -191,7 +201,7 @@ describe("native exact mirror orchestration", () => {
                 notebookMappings: [{ localNotebookId: dstBox, remoteNotebookId: srcBox }],
             },
         });
-        api.listNotebooks.mockResolvedValue([{ id: dstBox, name: "Mirror", closed: false }]);
+        api.listNotebooks.mockImplementation(async (target?: typeof remote) => [{ id: target ? dstBox : srcBox, name: "Mirror", closed: false }]);
         api.getDocumentLocation.mockImplementation(async (_blockId: string, target?: typeof remote) =>
             target ? { notebookId: dstBox, path: `data/${dstBox}/${id}.sy` } : { notebookId: srcBox, path: `data/${srcBox}/${id}.sy` });
 
@@ -231,6 +241,8 @@ describe("native exact mirror orchestration", () => {
         const image = '<span contenteditable="false" data-type="img" class="img"><span><img src="assets/example.png"></span></span>';
         const sourceDom = `<div data-node-id="${childId}" data-type="NodeTable"><table><tbody><tr><td>\u200B\u200B${image}</td></tr></tbody></table></div>`;
         const destinationDom = `<div data-node-id="${childId}" data-type="NodeTable"><table><tbody><tr><td>\u200B\u200B\u200B${image}</td></tr></tbody></table></div>`;
+        api.getDocumentAssets.mockResolvedValue(["data/assets/example.png"]);
+        api.downloadWorkspaceFile.mockResolvedValue(new Blob(["image-bytes"]));
         api.getBlockDOM.mockImplementation(async (_blockId: string, target?: typeof remote) => target ? destinationDom : sourceDom);
 
         await expect(mirrorDocumentsExact([id], undefined, remote)).resolves.toMatchObject({ count: 1 });
@@ -384,6 +396,102 @@ describe("native exact mirror orchestration", () => {
         expect(storage.clearPendingAfterVerifiedRollback).not.toHaveBeenCalled();
     });
 
+    it("awaits the asynchronous placeholder hash when a newly created document serves a stale tree", async () => {
+        const placeholderId = "20260904120200-opqrstu";
+        const sourceDom = `<div data-node-id="${childId}" data-type="NodeParagraph">Written body</div>`;
+        const placeholderDom = `<div data-node-id="${placeholderId}" data-type="NodeParagraph"></div>`;
+        let written = false;
+        let staleReads = 1;
+        let servedDom = placeholderDom;
+        api.getBlockDOM.mockImplementation(async (_id: string, target?: typeof remote) => {
+            if (!target) return sourceDom;
+            servedDom = !written || staleReads-- > 0 ? placeholderDom : sourceDom;
+            return servedDom;
+        });
+        api.updateBlockDOM.mockImplementation(async () => { written = true; });
+        api.getBlockIdentityRows.mockImplementation(async (_id: string, target?: typeof remote) => [
+            { id, parent_id: "", root_id: id, box: "box", path: `/${id}.sy`, hpath: "/Doc", type: "d", subtype: "", ial: "" },
+            { id: target && servedDom === placeholderDom ? placeholderId : childId, parent_id: id, root_id: id, box: "box", path: `/${id}.sy`, hpath: "/Doc", type: "p", subtype: "", ial: "" },
+        ]);
+
+        await expect(mirrorDocumentsExact([id], undefined, remote)).resolves.toMatchObject({ count: 1 });
+        expect(api.flushSqlQueue).toHaveBeenCalledWith(remote);
+        expect(storage.commitMirrorBaselines).toHaveBeenCalled();
+        expect(api.removeDocById).not.toHaveBeenCalled();
+    });
+
+    it.each(["divergent", "expired"])("does not accept a newly-created %s tree as a verified write", async (mode) => {
+        const placeholderDom = `<div data-node-id="${childId}" data-type="NodeParagraph">Placeholder</div>`;
+        const sourceDom = `<div data-node-id="${childId}" data-type="NodeParagraph">Written body</div>`;
+        const editorDom = `<div data-node-id="${childId}" data-type="NodeParagraph">Independent editor</div>`;
+        let written = false;
+        let now = 0;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        api.getBlockDOM.mockImplementation(async (_id: string, target?: typeof remote) => {
+            if (!target) return sourceDom;
+            if (!written) return placeholderDom;
+            now = 30_001;
+            return mode === "expired" ? placeholderDom : editorDom;
+        });
+        api.updateBlockDOM.mockImplementation(async () => { written = true; });
+        try {
+            const error = await mirrorDocumentsExact([id], undefined, remote).catch((value) => value);
+            expect(error).toBeInstanceOf(MirrorOperationError);
+            expect(error.details.state).toBe("partial");
+            expect(error.details.cause).toContain("final verification differs");
+            expect(api.flushSqlQueue).not.toHaveBeenCalled();
+            expect(api.removeDocById).not.toHaveBeenCalled();
+            expect(storage.commitMirrorBaselines).not.toHaveBeenCalled();
+            expect(storage.clearPendingAfterVerifiedRollback).not.toHaveBeenCalled();
+        } finally { clock.mockRestore(); }
+    });
+
+    it("captures an existing physical PDF annotation sidecar as a hashed dependency", async () => {
+        api.getDocumentAssets.mockResolvedValue(["data/assets/paper.pdf"]);
+        api.downloadWorkspaceFile.mockResolvedValue(new Blob(["pdf-bytes"]));
+        api.downloadWorkspaceFileIfExists.mockImplementation(async (path: string) =>
+            path === "data/assets/paper.pdf.sya" ? new Blob(["annotation-bytes"]) : null);
+        const snapshot = await captureDocumentSnapshot(id);
+        expect(snapshot.assets.map((asset) => asset.path)).toEqual(["data/assets/paper.pdf", "data/assets/paper.pdf.sya"]);
+        expect(snapshot.baseline.assets).toEqual(expect.arrayContaining([
+            { path: "data/assets/paper.pdf.sya", sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+        ]));
+        expect(api.downloadWorkspaceFileIfExists).toHaveBeenCalledWith("data/assets/paper.pdf.sya", undefined);
+    });
+
+    it("writes resolved notebook-local resources into the mapped notebook, not the global assets directory", async () => {
+        const srcBox = "20240922091315-yy1vlf4";
+        const dstBox = "20260907123000-abcdefg";
+        storage.inspectMirrorPair.mockResolvedValue({
+            valid: true, reasons: [], pending: false, allowedNotebookIds: [srcBox],
+            sourceIdentity: { workspaceId: "source", schemaVersion: 1, createdAt: "now" },
+            destinationIdentity: { workspaceId: "destination", schemaVersion: 1, createdAt: "now" },
+            sourceRecord: { pairId: "pair", baselines: {}, notebookIds: [srcBox], notebookMappings: [{ localNotebookId: srcBox, remoteNotebookId: dstBox }] },
+            destinationRecord: { pairId: "pair", baselines: {}, notebookIds: [dstBox], notebookMappings: [{ localNotebookId: dstBox, remoteNotebookId: srcBox }] },
+        });
+        api.listNotebooks.mockImplementation(async (target?: typeof remote) => [{ id: target ? dstBox : srcBox, name: "Mirror", closed: false }]);
+        api.getDocumentLocation.mockImplementation(async (_id: string, target?: typeof remote) => ({
+            notebookId: target ? dstBox : srcBox, path: `data/${target ? dstBox : srcBox}/${id}.sy`,
+        }));
+        api.getDocumentAssets.mockResolvedValue(["data/assets/picture.png"]);
+        api.resolveAssetPath.mockImplementation(async (_link: string, target?: typeof remote) =>
+            `/workspace/data/${target ? dstBox : srcBox}/assets/picture.png`);
+        api.readWorkspaceDirectoryIfExists.mockImplementation(async (path: string, target?: typeof remote) => {
+            const box = target ? dstBox : srcBox;
+            const entry = (name: string, isDir = false) => ({ name, isDir, isSymlink: false });
+            if (path === "data") return [entry(box, true)];
+            if (path === `data/${box}`) return [entry("assets", true)];
+            if (path === `data/${box}/assets`) return [entry("picture.png")];
+            return null;
+        });
+        api.downloadWorkspaceFile.mockResolvedValue(new Blob(["local-picture"]));
+
+        await expect(mirrorDocumentsExact([id], undefined, remote)).resolves.toMatchObject({ count: 1 });
+        expect(api.downloadWorkspaceFile).toHaveBeenCalledWith(`data/${srcBox}/assets/picture.png`, undefined);
+        expect(api.writeFile).toHaveBeenCalledWith(`data/${dstBox}/assets/picture.png`, expect.any(Blob), remote);
+        expect(api.writeFile).not.toHaveBeenCalledWith("data/assets/picture.png", expect.any(Blob), remote);
+    });
+
     it("reports a first differing DOM region when final verification finds genuine divergence", async () => {
         const sourceDom = `<div data-node-id="${childId}" data-type="NodeParagraph"><div contenteditable="true">New body</div></div>`;
         const beforeDom = `<div data-node-id="${childId}" data-type="NodeParagraph"><div contenteditable="true">Old body</div></div>`;
@@ -432,12 +540,15 @@ describe("native exact mirror orchestration", () => {
         api.getDocumentAssets.mockResolvedValue(["data/assets/shared.bin"]);
         api.downloadWorkspaceFile.mockResolvedValue(new Blob(["source-asset"]));
         api.downloadWorkspaceFileIfExists
-            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(null) // Batch preflight.
+            .mockResolvedValueOnce(null) // Recheck immediately before putFile.
             .mockResolvedValueOnce(new Blob(["other-writer-content"]))
             .mockResolvedValueOnce(new Blob(["other-writer-content"]));
         api.writeFile.mockRejectedValue(new Error("connection reset"));
         const error = await mirrorDocumentsExact([id], undefined, remote).catch((value) => value);
         expect(error.details.state).toBe("rolled-back");
+        expect(error.details.cause).toContain("connection reset");
+        expect(api.writeFile).toHaveBeenCalledWith("data/assets/shared.bin", expect.any(Blob), remote);
         expect(error.details.residualAssetPaths).toEqual(["data/assets/shared.bin"]);
         expect(api.removeWorkspaceFile).not.toHaveBeenCalled();
         expect(storage.clearPendingAfterVerifiedRollback).toHaveBeenCalledWith(

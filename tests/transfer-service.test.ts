@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
-    compareVersions: vi.fn((left: string, right: string) => left === right ? 0 : left > right ? 1 : -1),
     downloadExportArchive: vi.fn(),
     downloadWorkspaceFile: vi.fn(),
     downloadWorkspaceFileIfExists: vi.fn(),
@@ -17,6 +16,7 @@ const api = vi.hoisted(() => ({
     isEncryptedNotebook: vi.fn(),
     listNotebooks: vi.fn(),
     openNotebook: vi.fn(),
+    probeMirrorReads: vi.fn(),
     readTextFile: vi.fn(),
     reloadFileTree: vi.fn(),
     updateIndexes: vi.fn(),
@@ -25,7 +25,10 @@ const api = vi.hoisted(() => ({
 
 const mirror = vi.hoisted(() => ({ mirrorDocumentsExact: vi.fn() }));
 
-vi.mock("../src/siyuan-api", () => api);
+vi.mock("../src/siyuan-api", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../src/siyuan-api")>(),
+    ...api,
+}));
 vi.mock("../src/mirror-service", () => mirror);
 
 import {
@@ -50,9 +53,22 @@ beforeEach(() => {
 });
 
 describe("compatibility gates", () => {
-    it("rejects mismatched versions for destructive operations", async () => {
+    it("keeps full workspace migration on matching versions, even when mirror reads work", async () => {
         api.getSystemVersion.mockResolvedValueOnce("3.8.2").mockResolvedValueOnce("3.8.3");
-        await expect(assertCompatible(undefined, remote, true)).rejects.toThrow("requires matching SiYuan versions");
+        await expect(transferAllData(undefined, remote)).rejects.toMatchObject({
+            sourceVersion: "3.8.2", destinationVersion: "3.8.3",
+            message: expect.stringContaining("requires matching SiYuan versions"),
+        });
+        expect(api.exportAllData).not.toHaveBeenCalled();
+        expect(api.importAllData).not.toHaveBeenCalled();
+    });
+
+    it("retains the minimum version on both sides", async () => {
+        api.getSystemVersion.mockResolvedValueOnce("3.8.1");
+        await expect(assertCompatible()).rejects.toThrow("Source SiYuan 3.8.1");
+        api.getSystemVersion.mockResolvedValueOnce("3.9.1").mockResolvedValueOnce("3.8.1");
+        await expect(transferDocumentsPreservingIds(["doc"], undefined, remote)).rejects.toThrow("Destination SiYuan 3.8.1");
+        expect(mirror.mirrorDocumentsExact).not.toHaveBeenCalled();
     });
 });
 
@@ -107,7 +123,7 @@ describe("safe document transfer", () => {
 });
 
 describe("preserve-ID transfer", () => {
-    it("requires exact versions and delegates to native exact mirror orchestration", async () => {
+    it("checks read capabilities and delegates to native exact mirror orchestration", async () => {
         mirror.mirrorDocumentsExact.mockResolvedValue({
             count: 1,
             warnings: ["reload warning"],
@@ -123,11 +139,21 @@ describe("preserve-ID transfer", () => {
         expect(api.updateIndexes).not.toHaveBeenCalled();
     });
 
-    it("does not invoke mirror orchestration when exact versions differ", async () => {
-        api.getSystemVersion.mockResolvedValueOnce("3.8.2").mockResolvedValueOnce("3.8.3");
+    it.each([["3.9.1", "3.8.12"], ["3.8.12", "3.9.1"], ["3.8.4", "3.9.0"]])("allows %s to %s after both probes", async (from, to) => {
+        api.getSystemVersion.mockResolvedValueOnce(from).mockResolvedValueOnce(to);
+        await transferDocumentsPreservingIds(["20260904120000-abcdefg"], undefined, remote);
+        expect(api.probeMirrorReads).toHaveBeenCalledWith(undefined);
+        expect(api.probeMirrorReads).toHaveBeenCalledWith(remote);
+        expect(mirror.mirrorDocumentsExact).toHaveBeenCalledOnce();
+    });
+
+    it("does not start mirroring when the destination cannot read blocks", async () => {
+        api.getSystemVersion.mockResolvedValueOnce("3.9.1").mockResolvedValueOnce("3.8.12");
+        api.probeMirrorReads.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("SQL denied"));
         await expect(transferDocumentsPreservingIds(["20260904120000-abcdefg"], undefined, remote))
-            .rejects.toThrow("requires matching SiYuan versions");
+            .rejects.toThrow("Destination SiYuan 3.8.12: SQL denied");
         expect(mirror.mirrorDocumentsExact).not.toHaveBeenCalled();
+        expect(api.exportDocuments).not.toHaveBeenCalled();
     });
 });
 

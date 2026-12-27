@@ -18,12 +18,21 @@ export interface AssetFingerprint {
     sha256: string;
 }
 
-// Bump when the fingerprint inputs change so baselines computed with older
-// inputs are treated as absent instead of producing false conflicts after
-// an upgrade (e.g. v1 did not normalize volatile DOM metadata; v5 switched
-// the fingerprint to the notebook-independent logical path and blanked the
-// per-endpoint `box` field of identity rows so mapped notebooks compare).
-export const BASELINE_HASH_VERSION = 5;
+// v6 binds logical resource locations and includes PDF annotation sidecars.
+// Known old baselines require verified migration, never implicit adoption.
+export const BASELINE_HASH_VERSION = 6;
+
+export interface MirrorAssetSnapshot extends AssetFingerprint {
+    content: Blob;
+    logicalPath?: string;
+    kind?: "file" | "pdf-annotation";
+}
+
+export interface MirrorAssetReference {
+    link: string;
+    path: string;
+    pdf: boolean;
+}
 
 export interface MirrorDocumentBaseline {
     hashVersion: number;
@@ -93,6 +102,9 @@ export interface MirrorPairStatus {
     sourceRecord: MirrorPeerRecord | null;
     destinationRecord: MirrorPeerRecord | null;
     allowedNotebookIds: string[];
+    /** Destination IDs corresponding to the currently usable mappings. */
+    allowedDestinationNotebookIds?: string[];
+    missingNotebooks?: { side: "source" | "destination"; id: string }[];
     pending: boolean;
 }
 
@@ -114,7 +126,10 @@ export interface MirrorDocumentSnapshot {
     managedAttrs: BlockAttrs;
     identityRows: BlockIdentityRow[];
     blockIds: string[];
-    assets: Array<AssetFingerprint & { content: Blob }>;
+    assets: MirrorAssetSnapshot[];
+    assetReferences?: MirrorAssetReference[];
+    /** Runtime-only v5 projection, available only when the old inputs are provable. */
+    legacyBaseline?: MirrorDocumentBaseline;
     baseline: MirrorDocumentBaseline;
 }
 

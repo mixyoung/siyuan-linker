@@ -43,6 +43,20 @@ type SiYuanResponse<T> = {
     data: T;
 };
 
+export interface WorkspaceDirectoryEntry {
+    name: string;
+    isDir: boolean;
+    isSymlink: boolean;
+    updated: number;
+}
+
+export class SiYuanApiError extends Error {
+    constructor(message: string, readonly code: number) {
+        super(message);
+        this.name = "SiYuanApiError";
+    }
+}
+
 const RESPONSE_PREVIEW_LIMIT = 300;
 const NODE_ID_PATTERN = /^\d{14}-[a-z0-9]{7}$/;
 const NOTEBOOK_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -133,11 +147,11 @@ export async function readApiResponse<T>(response: Response, action: string): Pr
     } catch {
         throw new Error(`${action}: invalid JSON from ${response.url || "the SiYuan API"}: ${preview || "empty response"}`);
     }
-    if (typeof result.code !== "number") {
+    if (!result || typeof result.code !== "number" || !Number.isFinite(result.code)) {
         throw new Error(`${action}: invalid SiYuan response from ${response.url || "the SiYuan API"}`);
     }
     if (result.code !== 0) {
-        throw new Error(`${action}: ${result.msg || `SiYuan error ${result.code}`}`);
+        throw new SiYuanApiError(`${action}: ${result.msg || `SiYuan error ${result.code}`}`, result.code);
     }
     return result.data;
 }
@@ -374,7 +388,7 @@ export async function getNotebookName(notebookId: string, target?: TargetConnect
     return name;
 }
 
-export async function isEncryptedNotebook(notebookId: string, target?: TargetConnection): Promise<boolean> {
+async function encryptedNotebookIds(target?: TargetConnection): Promise<string[]> {
     const data = await requestJson<{ boxes?: unknown }>(
         "/api/notebook/getEncryptedNotebookStatus",
         {},
@@ -382,7 +396,15 @@ export async function isEncryptedNotebook(notebookId: string, target?: TargetCon
         target,
     );
     if (!Array.isArray(data?.boxes)) throw new Error("Check encrypted notebooks: invalid response");
-    return data.boxes.some((box) => box && typeof box === "object" && (box as Record<string, unknown>).id === notebookId);
+    return data.boxes.map((box) => {
+        const id = (box as { id?: unknown } | null)?.id;
+        if (typeof id !== "string" || !id) throw new Error("Check encrypted notebooks: invalid notebook entry");
+        return id;
+    });
+}
+
+export async function isEncryptedNotebook(notebookId: string, target?: TargetConnection): Promise<boolean> {
+    return (await encryptedNotebookIds(target)).includes(notebookId);
 }
 
 export async function exportDocuments(docIds: string[], target?: TargetConnection): Promise<string> {
@@ -452,7 +474,7 @@ export function normalizeAssetPath(path: string): string {
 export async function getDocumentAssets(docId: string, target?: TargetConnection): Promise<string[]> {
     const data = await requestJson<unknown>(
         "/api/asset/getDocAssets",
-        { id: docId, retainQueryStr: false },
+        { id: docId, retainQueryStr: true },
         "List document assets",
         target,
     );
@@ -461,6 +483,39 @@ export async function getDocumentAssets(docId: string, target?: TargetConnection
         throw new Error("List document assets: invalid asset list response");
     }
     return [...new Set(data.map((path) => normalizeAssetPath(String(path))))];
+}
+
+export async function resolveAssetPath(path: string, target?: TargetConnection): Promise<string> {
+    if (!path.startsWith("assets/") || /[\\\0\r\n]/.test(path)) throw new Error("Resolve asset: invalid resource link");
+    const data = await requestJson<unknown>("/api/asset/resolveAssetPath", { path }, "Resolve asset", target);
+    if (typeof data !== "string" || !data.trim()) throw new Error("Resolve asset: invalid physical path response");
+    return data;
+}
+
+export async function readWorkspaceDirectoryIfExists(path: string, target?: TargetConnection): Promise<WorkspaceDirectoryEntry[] | null> {
+    if ((path !== "data" && !path.startsWith("data/")) || /[\\\0\r\n]/.test(path)
+        || path.split("/").some((part) => !part || part === "." || part === "..")) {
+        throw new Error("Read directory: invalid workspace directory path");
+    }
+    let data: unknown;
+    try { data = await requestJson<unknown>("/api/file/readDir", { path }, `Read directory ${path}`, target); }
+    catch (error) {
+        if (error instanceof SiYuanApiError && error.code === 404) return null;
+        throw error;
+    }
+    if (!Array.isArray(data)) throw new Error(`Read directory ${path}: invalid entry list`);
+    const seen = new Set<string>();
+    return data.map((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`Read directory ${path}: invalid entry`);
+        const value = entry as Record<string, unknown>;
+        if (typeof value.name !== "string" || !value.name || /[/\\\0]/.test(value.name) || [".", ".."].includes(value.name)
+            || typeof value.isDir !== "boolean" || typeof value.isSymlink !== "boolean"
+            || typeof value.updated !== "number" || !Number.isFinite(value.updated) || seen.has(value.name)) {
+            throw new Error(`Read directory ${path}: invalid entry metadata`);
+        }
+        seen.add(value.name);
+        return { name: value.name, isDir: value.isDir, isSymlink: value.isSymlink, updated: value.updated };
+    });
 }
 
 export async function createDocWithMd(input: CreateDocWithMdInput, target?: TargetConnection): Promise<string> {
@@ -571,6 +626,20 @@ export async function readonlySql(statement: string, target?: TargetConnection):
 const SQL_PAGE_SIZE = 256;
 const SQL_ID_CHUNK_SIZE = 200;
 const BLOCK_IDENTITY_COLUMNS = "id, parent_id, root_id, box, path, hpath, type, subtype, ial";
+
+// Exercise the parsers used by the mirror. The query checks the required
+// columns without reading any notes, including on an empty workspace.
+export async function probeMirrorReads(target?: TargetConnection): Promise<void> {
+    const [rows, entries] = await Promise.all([
+        readonlySql(`SELECT COUNT(*) AS linker_probe FROM (SELECT ${BLOCK_IDENTITY_COLUMNS} FROM blocks WHERE 0)`, target),
+        readWorkspaceDirectoryIfExists("data", target),
+        encryptedNotebookIds(target),
+    ]);
+    if (rows.length !== 1 || (rows[0].linker_probe !== 0 && rows[0].linker_probe !== "0")) {
+        throw new Error("Readonly SQL: unexpected block schema probe response");
+    }
+    if (!entries) throw new Error("Read directory data: workspace data directory unavailable");
+}
 
 function parseBlockIdentityRow(row: SqlRow, action: string): BlockIdentityRow {
     if (typeof row.id !== "string" || typeof row.root_id !== "string" || typeof row.box !== "string" || typeof row.path !== "string") {

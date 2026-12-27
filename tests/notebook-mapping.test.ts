@@ -43,6 +43,33 @@ beforeEach(() => {
 });
 
 describe("notebook mapping and lineage extensions", () => {
+    it("can establish a first mapping on an empty pair without authorizing any note beforehand", async () => {
+        await pairMirrorWorkspaces(undefined, remote);
+        expect(await inspectMirrorPair(undefined, remote)).toMatchObject({
+            valid: false, missingNotebooks: [], allowedNotebookIds: [],
+        });
+        await expect(createAndMapNotebook("nonexistent", "Remote Copy", undefined, remote)).rejects.toThrow("Missing source");
+        expect(api.createNotebook).not.toHaveBeenCalled();
+    });
+
+    it("excludes only the missing mapped notebook in both directions", async () => {
+        await pairMirrorWorkspaces(undefined, remote);
+        await addNotebookMapping(undefined, remote, { localNotebookId: "nb-loc", remoteNotebookId: "nb-rem" });
+        await addNotebookMapping(undefined, remote, { localNotebookId: "other", remoteNotebookId: "gone" });
+        const local = [{ id: "nb-loc", name: "Local" }, { id: "other", name: "Other" }];
+        const dest = [{ id: "nb-rem", name: "Remote" }];
+        api.listNotebooks.mockResolvedValueOnce(local).mockResolvedValueOnce(dest)
+            .mockResolvedValueOnce(dest).mockResolvedValueOnce(local);
+        expect(await inspectMirrorPair(undefined, remote)).toMatchObject({
+            valid: true, allowedNotebookIds: ["nb-loc"], allowedDestinationNotebookIds: ["nb-rem"],
+            missingNotebooks: [{ side: "destination", id: "gone" }],
+        });
+        expect(await inspectMirrorPair(remote, undefined)).toMatchObject({
+            valid: true, allowedNotebookIds: ["nb-rem"], allowedDestinationNotebookIds: ["nb-loc"],
+            missingNotebooks: [{ side: "source", id: "gone" }],
+        });
+    });
+
     it("resolves notebook mappings forward and backward", async () => {
         const record = {
             pairId: "p1",
@@ -95,6 +122,8 @@ describe("notebook mapping and lineage extensions", () => {
         await pairMirrorWorkspaces(undefined, remote);
         const created = await createAndMapNotebook("nb-loc", "Remote Copy", undefined, remote);
         expect(created.id).toBeDefined();
+        api.listNotebooks.mockResolvedValueOnce([{ id: "nb-loc", name: "Local" }])
+            .mockResolvedValueOnce([{ id: created.id, name: "Remote Copy" }]);
 
         const status = await inspectMirrorPair(undefined, remote);
         expect(status.valid).toBe(true);

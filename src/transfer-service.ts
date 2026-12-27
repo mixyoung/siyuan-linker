@@ -9,6 +9,7 @@ import {
     getSystemVersion,
     importAllData,
     importDocuments,
+    probeMirrorReads,
     readTextFile,
     reloadFileTree,
     type TargetConnection,
@@ -30,10 +31,16 @@ export interface CompatibilityResult {
     destinationVersion: string;
 }
 
+export class FullTransferVersionMismatch extends Error {
+    constructor(readonly sourceVersion: string, readonly destinationVersion: string) {
+        super(`Full workspace transfer requires matching SiYuan versions (${sourceVersion} vs ${destinationVersion})`);
+    }
+}
+
 export async function assertCompatible(
     source?: TargetConnection,
     destination?: TargetConnection,
-    exact = false,
+    requireSameVersion = false,
 ): Promise<CompatibilityResult> {
     const [sourceVersion, destinationVersion] = await Promise.all([
         getSystemVersion(source),
@@ -45,10 +52,29 @@ export async function assertCompatible(
     if (compareVersions(destinationVersion, MIN_SIYUAN_VERSION) < 0) {
         throw new Error(`Destination SiYuan ${destinationVersion} is older than required ${MIN_SIYUAN_VERSION}`);
     }
-    if (exact && compareVersions(sourceVersion, destinationVersion) !== 0) {
-        throw new Error(`This operation requires matching SiYuan versions (${sourceVersion} vs ${destinationVersion})`);
+    if (requireSameVersion && compareVersions(sourceVersion, destinationVersion) !== 0) {
+        throw new FullTransferVersionMismatch(sourceVersion, destinationVersion);
     }
     return { sourceVersion, destinationVersion };
+}
+
+/** Read-only checks for document mirroring. No result is reused across transfers. */
+export async function checkMirrorCompatibility(
+    source?: TargetConnection,
+    destination?: TargetConnection,
+): Promise<CompatibilityResult> {
+    const versions = await assertCompatible(source, destination);
+    const probe = async (side: string, version: string, target?: TargetConnection) => {
+        try { await probeMirrorReads(target); }
+        catch (error) {
+            throw new Error(`${side} SiYuan ${version}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    };
+    await Promise.all([
+        probe("Source", versions.sourceVersion, source),
+        probe("Destination", versions.destinationVersion, destination),
+    ]);
+    return versions;
 }
 
 type DocumentGroup = {
@@ -122,7 +148,7 @@ export async function transferDocumentsPreservingIds(
 ): Promise<TransferResult> {
     const uniqueDocIds = [...new Set(docIds)];
     if (!uniqueDocIds.length) return { count: 0, warnings: [] };
-    await assertCompatible(source, destination, true);
+    await checkMirrorCompatibility(source, destination);
     const result = await mirrorDocumentsExact(uniqueDocIds, source, destination, options);
     return { count: result.count, warnings: result.warnings };
 }

@@ -81,8 +81,8 @@ function parseBaseline(value: unknown, key: string): MirrorDocumentBaseline {
         || item.blockIds.some((id) => typeof id !== "string") || !Array.isArray(item.assets)) {
         throw new Error(`Mirror lineages: invalid baseline ${key}`);
     }
-    // Baselines written before hashVersion existed are treated as version 1;
-    // the transfer service ignores baselines whose version is not current.
+    // Preserve old hash versions for the mirror service's verified migration
+    // checks; absence of a version identifies the original v1 format.
     const hashVersion = item.hashVersion === undefined ? 1 : item.hashVersion;
     if (typeof hashVersion !== "number" || !Number.isInteger(hashVersion) || hashVersion < 1) {
         throw new Error(`Mirror lineages: invalid baseline ${key}`);
@@ -269,15 +269,16 @@ function canonicalTombstones(record: MirrorPeerRecord): string {
 }
 
 function notebooksMatch(left: MirrorPeerRecord, right: MirrorPeerRecord): boolean {
-    if (JSON.stringify(sortedUnique(left.notebookIds)) === JSON.stringify(sortedUnique(right.notebookIds))) {
-        return true;
+    const mapped = new Map<string, string>();
+    for (const { localNotebookId, remoteNotebookId } of left.notebookMappings ?? []) {
+        if (!left.notebookIds.includes(localNotebookId) || mapped.has(localNotebookId)) return false;
+        mapped.set(localNotebookId, remoteNotebookId);
     }
-    const mappingMap = new Map<string, string>();
-    for (const m of left.notebookMappings ?? []) {
-        mappingMap.set(m.localNotebookId, m.remoteNotebookId);
-    }
-    const translatedLeft = sortedUnique(left.notebookIds.map((id) => mappingMap.get(id) ?? id));
-    return JSON.stringify(translatedLeft) === JSON.stringify(sortedUnique(right.notebookIds));
+    // Legacy records use implicit identity mappings. Include these when checking
+    // for aliases, even when the two lists happen to contain identical IDs.
+    const translated = left.notebookIds.map((id) => mapped.get(id) ?? id);
+    return new Set(translated).size === translated.length
+        && JSON.stringify(translated.sort()) === JSON.stringify(sortedUnique(right.notebookIds));
 }
 
 function recordsMatch(left: MirrorPeerRecord, right: MirrorPeerRecord): boolean {
@@ -285,14 +286,15 @@ function recordsMatch(left: MirrorPeerRecord, right: MirrorPeerRecord): boolean 
         Object.fromEntries(Object.entries(record.baselines).sort(([leftId], [rightId]) => leftId.localeCompare(rightId))),
     );
     return left.pairId === right.pairId && left.localWorkspaceId === right.peerWorkspaceId && left.peerWorkspaceId === right.localWorkspaceId
-        && notebooksMatch(left, right)
+        && notebooksMatch(left, right) && notebooksMatch(right, left)
         && canonicalBaselines(left) === canonicalBaselines(right)
         && canonicalMappings(left) === canonicalMappings(right)
         && canonicalTombstones(left) === canonicalTombstones(right)
         && JSON.stringify(left.pendingOperation ?? null) === JSON.stringify(right.pendingOperation ?? null);
 }
 
-export async function inspectMirrorPair(source?: TargetConnection, destination?: TargetConnection): Promise<MirrorPairStatus> {
+// Metadata ownership and recovery must still work if a notebook disappears.
+async function inspectMirrorLineage(source?: TargetConnection, destination?: TargetConnection): Promise<MirrorPairStatus> {
     const reasons: string[] = [];
     let sourceIdentity: WorkspaceIdentity | null = null;
     let destinationIdentity: WorkspaceIdentity | null = null;
@@ -315,9 +317,44 @@ export async function inspectMirrorPair(source?: TargetConnection, destination?:
     }
     return {
         state: "ready", valid: reasons.length === 0, reasons, sourceIdentity, destinationIdentity, sourceRecord, destinationRecord,
-        allowedNotebookIds: sourceRecord && destinationRecord && recordsMatch(sourceRecord, destinationRecord) ? sortedUnique(sourceRecord.notebookIds) : [],
+        allowedNotebookIds: [],
         pending: Boolean(sourceRecord?.pendingOperation || destinationRecord?.pendingOperation),
     };
+}
+
+export async function inspectMirrorPair(source?: TargetConnection, destination?: TargetConnection): Promise<MirrorPairStatus> {
+    const status = await inspectMirrorLineage(source, destination);
+    if (!status.valid || !status.sourceRecord) return status;
+    const record = status.sourceRecord;
+    const missing: NonNullable<MirrorPairStatus["missingNotebooks"]> = [];
+    const destinations: string[] = [];
+    const inventory = async (side: string, target?: TargetConnection) => {
+        try { return new Set((await listNotebooks(target)).map(({ id }) => id)); }
+        catch (error) { throw new Error(`${side} notebook list unavailable: ${String(error)}`); }
+    };
+    try {
+        const [from, to] = await Promise.all([inventory("Source", source), inventory("Destination", destination)]);
+        for (const id of record.notebookIds) {
+            const targetId = resolveNotebookMapping(record, id)!;
+            if (!from.has(id)) missing.push({ side: "source", id });
+            if (!to.has(targetId)) missing.push({ side: "destination", id: targetId });
+            if (from.has(id) && to.has(targetId)) {
+                status.allowedNotebookIds.push(id);
+                destinations.push(targetId);
+            }
+        }
+    } catch (error) {
+        return { ...status, valid: false, allowedNotebookIds: [], reasons: [String(error)] };
+    }
+    status.allowedDestinationNotebookIds = destinations;
+    status.missingNotebooks = missing;
+    if (!status.allowedNotebookIds.length) {
+        status.valid = false;
+        status.reasons = missing.length
+            ? missing.map(({ side, id }) => `Missing ${side} notebook ${id}`)
+            : ["No notebook mappings configured"];
+    }
+    return status;
 }
 
 async function pairMirrorWorkspacesUnlocked(source?: TargetConnection, destination?: TargetConnection): Promise<MirrorPairingResult> {
@@ -336,9 +373,11 @@ async function pairMirrorWorkspacesUnlocked(source?: TargetConnection, destinati
     if (existingSourceRecord || existingDestinationRecord) {
         if (existingSourceRecord && existingDestinationRecord && recordsMatch(existingSourceRecord, existingDestinationRecord)
             && !existingSourceRecord.pendingOperation && !existingDestinationRecord.pendingOperation) {
+            const current = await inspectMirrorPair(source, destination);
+            if (!current.valid && !current.missingNotebooks) throw new Error(current.reasons.join("; "));
             return {
                 sourceIdentity, destinationIdentity, pairId: existingSourceRecord.pairId,
-                allowedNotebookIds: sortedUnique(existingSourceRecord.notebookIds), destinationIdentityRotated,
+                allowedNotebookIds: current.allowedNotebookIds, destinationIdentityRotated,
             };
         }
         throw new Error("Mirror pairing refused to overwrite existing, pending, or divergent peer lineage records");
@@ -369,7 +408,7 @@ async function pairMirrorWorkspacesUnlocked(source?: TargetConnection, destinati
         try { await writeMirrorLineages(previousSourceStore, source); } catch { /* Inspection will conservatively report any unilateral record. */ }
         throw error;
     }
-    const status = await inspectMirrorPair(source, destination);
+    const status = await inspectMirrorLineage(source, destination);
     if (!status.valid) throw new Error(`Mirror pairing verification failed: ${status.reasons.join("; ")}`);
     return { sourceIdentity, destinationIdentity, pairId, allowedNotebookIds: notebookIds, destinationIdentityRotated };
 }
@@ -383,7 +422,7 @@ export async function updateMatchingPeerRecords(
     destination: TargetConnection | undefined,
     mutate: (sourceRecord: MirrorPeerRecord, destinationRecord: MirrorPeerRecord) => void,
 ): Promise<void> {
-    const status = await inspectMirrorPair(source, destination);
+    const status = await inspectMirrorLineage(source, destination);
     const structuralReasons = status.reasons.filter((reason) => reason !== "A previous mirror operation is still pending");
     if (structuralReasons.length || !status.sourceIdentity || !status.destinationIdentity || !status.sourceRecord || !status.destinationRecord
         || !recordsMatch(status.sourceRecord, status.destinationRecord)) {
@@ -419,7 +458,7 @@ export async function persistPendingOperation(
         sourceRecord.pendingOperation = pending;
         destinationRecord.pendingOperation = pending;
     });
-    const status = await inspectMirrorPair(source, destination);
+    const status = await inspectMirrorLineage(source, destination);
     if (!status.sourceRecord?.pendingOperation || !status.destinationRecord?.pendingOperation
         || status.sourceRecord.pendingOperation.operationId !== pending.operationId
         || status.destinationRecord.pendingOperation.operationId !== pending.operationId) {
@@ -432,7 +471,7 @@ export async function assertPendingOperationOwnership(
     source?: TargetConnection,
     destination?: TargetConnection,
 ): Promise<void> {
-    const status = await inspectMirrorPair(source, destination);
+    const status = await inspectMirrorLineage(source, destination);
     if (!status.sourceIdentity || !status.destinationIdentity || !status.sourceRecord || !status.destinationRecord
         || status.sourceIdentity.workspaceId !== pending.sourceWorkspaceId
         || status.destinationIdentity.workspaceId !== pending.destinationWorkspaceId
@@ -529,13 +568,16 @@ export async function createAndMapNotebook(
     // with transfers on the same endpoint pair; otherwise a concurrent exact
     // mirror could rewrite the lineages while the mapping is half-written.
     return withMirrorOperationLock(source, destination, async () => {
-        const status = await inspectMirrorPair(source, destination);
+        const status = await inspectMirrorLineage(source, destination);
         if (!status.valid || !status.sourceRecord) {
             throw new Error("Cannot create and map notebook: pairing is not valid");
         }
         const existing = resolveNotebookMapping(status.sourceRecord, sourceNotebookId);
-        if (existing && existing !== sourceNotebookId) {
+        if (existing) {
             throw new Error(`Source notebook ${sourceNotebookId} is already mapped to ${existing}`);
+        }
+        if (!(await listNotebooks(source)).some(({ id }) => id === sourceNotebookId)) {
+            throw new Error(`Missing source notebook ${sourceNotebookId}`);
         }
         const notebook = await createNotebook(destinationNotebookName, destination);
         await addNotebookMapping(source, destination, {
@@ -645,7 +687,7 @@ export async function clearPendingAfterVerifiedRollback(
         delete sourceRecord.pendingOperation;
         delete destinationRecord.pendingOperation;
     });
-    const status = await inspectMirrorPair(source, destination);
+    const status = await inspectMirrorLineage(source, destination);
     if (!status.valid || status.pending) throw new Error("Rolled-back mirror pending state was not cleared and verified on both workspaces");
 }
 

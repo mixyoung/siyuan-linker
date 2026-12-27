@@ -1,4 +1,5 @@
 import {
+    assertDocumentPath,
     assertNodeId,
     assertNotebookId,
     getDocumentLocation,
@@ -80,48 +81,102 @@ interface DocSqlRow {
     hpath: string;
 }
 
-// Enumerates the documents of one notebook on one endpoint. Errors MUST
-// propagate: swallowing them would present a real notebook as empty and,
-// under a propagating deletion policy, plan a mass delete (engine fix E5).
+const DOCUMENT_PAGE_SIZE = 512;
+
+function documentLogicalPath(row: DocSqlRow): string {
+    assertNodeId(row.id, "document ID");
+    const logicalPath = sqlPathToLogical(assertDocumentPath(row.path));
+    const segments = logicalPath.split("/");
+    if (segments[segments.length - 1] !== `${row.id}.sy`) {
+        throw new Error(`Document path does not match document ID ${row.id}`);
+    }
+    return logicalPath;
+}
+
+// The kernel adds the search-result limit to SQL without an explicit LIMIT.
+// Read through a stable ID cursor until empty, even for short pages, and fail
+// closed if the index count changes or the returned rows are incomplete.
 async function fetchNotebookDocRows(notebookId: string, target?: TargetConnection): Promise<DocSqlRow[]> {
     const safeNotebookId = assertNotebookId(notebookId);
-    const rows = await readonlySql(
-        `SELECT id, parent_id, root_id, box, path, hpath FROM blocks WHERE type = 'd' AND box = '${safeNotebookId}'`,
-        target,
-    );
-    return rows.map((r) => ({
-        id: String(r.id),
-        parent_id: String(r.parent_id ?? ""),
-        root_id: String(r.root_id ?? ""),
-        box: String(r.box ?? ""),
-        path: String(r.path ?? ""),
-        hpath: String(r.hpath ?? ""),
-    }));
+    const where = `type = 'd' AND box = '${safeNotebookId}'`;
+    const countDocuments = async (): Promise<number> => {
+        const rows = await readonlySql(`SELECT COUNT(*) AS count FROM blocks WHERE ${where}`, target);
+        const count = rows[0]?.count;
+        if (rows.length !== 1 || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+            throw new Error("Document enumeration: invalid document count");
+        }
+        return count;
+    };
+    const expectedCount = await countDocuments();
+    const result: DocSqlRow[] = [];
+    let lastId = "";
+    for (;;) {
+        const cursor = lastId ? ` AND id > '${lastId}'` : "";
+        const rows = await readonlySql(
+            `SELECT id, parent_id, root_id, box, path, hpath FROM blocks WHERE ${where}${cursor} ORDER BY id LIMIT ${DOCUMENT_PAGE_SIZE}`,
+            target,
+        );
+        if (!rows.length) break;
+        const parsed = rows.map((r) => ({
+            id: String(r.id),
+            parent_id: String(r.parent_id ?? ""),
+            root_id: String(r.root_id ?? ""),
+            box: String(r.box ?? ""),
+            path: String(r.path ?? ""),
+            hpath: String(r.hpath ?? ""),
+        }));
+        for (const [index, row] of parsed.entries()) {
+            documentLogicalPath(row);
+            if (row.box !== safeNotebookId || row.root_id !== row.id) {
+                throw new Error(`Document enumeration: invalid document row ${row.id}`);
+            }
+            if (row.id <= (index ? parsed[index - 1].id : lastId)) {
+                throw new Error("Document enumeration: pagination did not advance");
+            }
+        }
+        result.push(...parsed);
+        if (result.length > expectedCount) throw new Error("Document enumeration: document count changed");
+        lastId = parsed[parsed.length - 1].id;
+    }
+    if (await countDocuments() !== expectedCount || result.length !== expectedCount) {
+        throw new Error("Document enumeration: document count changed or index is incomplete");
+    }
+    return result;
 }
 
 export function collectDescendantIds(rootDocId: string, rows: DocSqlRow[]): string[] {
-    const childrenByParent = new Map<string, string[]>();
-    for (const r of rows) {
-        if (r.parent_id) {
-            const list = childrenByParent.get(r.parent_id) ?? [];
-            list.push(r.id);
-            childrenByParent.set(r.parent_id, list);
-        }
+    assertNodeId(rootDocId, "root document ID");
+    const roots = rows.filter((row) => row.id === rootDocId);
+    if (roots.length !== 1) throw new Error(`Document enumeration: root document ${rootDocId} is missing or ambiguous`);
+    const root = roots[0];
+    assertNotebookId(root.box);
+    const prefix = `${documentLogicalPath(root)}/`;
+    const descendants = new Map<string, string>();
+    // Document rows have an empty parent_id and root_id = id. Their hierarchy
+    // lives in the notebook-local file path, not in the block parent graph.
+    for (const row of rows) {
+        if (row.box !== root.box || row.id === rootDocId) continue;
+        const logicalPath = documentLogicalPath(row);
+        if (logicalPath.startsWith(prefix)) descendants.set(row.id, logicalPath);
     }
+    return [...descendants.entries()]
+        .sort((left, right) => left[1].split("/").length - right[1].split("/").length || left[1].localeCompare(right[1]))
+        .map(([id]) => id);
+}
 
-    const descendants: string[] = [];
-    const queue = [rootDocId];
-    while (queue.length > 0) {
-        const current = queue.shift()!;
-        const children = childrenByParent.get(current) ?? [];
-        for (const childId of children) {
-            if (!descendants.includes(childId)) {
-                descendants.push(childId);
-                queue.push(childId);
-            }
-        }
+// Shared by the plugin's current-document tree action and live verification.
+// A missing or moved root is an enumeration failure, never a leaf-only scope.
+export async function getDocumentTreeIds(rootDocId: string, target?: TargetConnection): Promise<string[]> {
+    assertNodeId(rootDocId, "root document ID");
+    const location = await getDocumentLocation(rootDocId, target);
+    const rows = await fetchNotebookDocRows(location.notebookId, target);
+    const descendants = collectDescendantIds(rootDocId, rows);
+    const root = rows.find((row) => row.id === rootDocId)!;
+    const expectedPath = sqlPathToLogical(buildLogicalPath(location.notebookId, location.path));
+    if (documentLogicalPath(root) !== expectedPath) {
+        throw new Error(`Document enumeration: root document ${rootDocId} moved during enumeration`);
     }
-    return descendants;
+    return [rootDocId, ...descendants];
 }
 
 async function captureRowsIntoSnapshot(

@@ -242,6 +242,10 @@ describe("end-to-end sync flow", () => {
 
     it("supports notebook mapping creation via createAndMapNotebook", async () => {
         await pairMirrorWorkspaces(undefined, remote);
+        api.listNotebooks.mockImplementation(async (target?: { url?: string }) => [
+            { id: "nb-1", name: "Notebook 1" },
+            { id: target ? "nb-target-1" : "nb-local", name: "Mapped" },
+        ]);
         const result = await createAndMapNotebook("nb-local", "Remote Notebook", undefined, remote);
         expect(result.id).toBe("nb-target-1");
 

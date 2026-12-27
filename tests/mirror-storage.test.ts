@@ -42,6 +42,30 @@ beforeEach(() => {
 });
 
 describe("mirror workspace metadata", () => {
+    it("keeps the lineage intact but stops advertising a notebook removed from the local workspace", async () => {
+        const pair = await pairMirrorWorkspaces(undefined, remote);
+        api.listNotebooks.mockImplementation(async (target?: { url?: string }) => target
+            ? [{ id: "shared", name: "Remote" }] : [{ id: "different", name: "Remote" }]);
+        const writes = api.writeFile.mock.calls.length;
+        expect(await inspectMirrorPair(undefined, remote)).toMatchObject({
+            valid: false, allowedNotebookIds: [], missingNotebooks: [{ side: "source", id: "shared" }],
+        });
+        expect(await inspectMirrorPair(remote, undefined)).toMatchObject({
+            valid: false, missingNotebooks: [{ side: "destination", id: "shared" }],
+        });
+        expect(await pairMirrorWorkspaces(undefined, remote)).toMatchObject({ pairId: pair.pairId, allowedNotebookIds: [] });
+        expect(api.writeFile.mock.calls.length).toBe(writes);
+    });
+
+    it("distinguishes a failed notebook list from a missing mapping", async () => {
+        await pairMirrorWorkspaces(undefined, remote);
+        api.listNotebooks.mockRejectedValueOnce(new Error("denied"));
+        const status = await inspectMirrorPair(undefined, remote);
+        expect(status).toMatchObject({ valid: false, allowedNotebookIds: [] });
+        expect(status.missingNotebooks).toBeUndefined();
+        expect(status.reasons.join()).toMatch(/Source notebook list unavailable.*denied/);
+    });
+
     it("creates identities, intersects exact notebook IDs, writes matching records, and exposes status", async () => {
         const result = await pairMirrorWorkspaces(undefined, remote);
         expect(result.allowedNotebookIds).toEqual(["shared"]);

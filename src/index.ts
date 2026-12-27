@@ -12,8 +12,8 @@ import {
 import App from "./app.vue";
 import "@/index.scss";
 import { awaitConfirmation, buildConfirmationList, escapeHtml } from "./confirmation-content";
-import { assertNotebookId, getDocumentLocation, getSystemVersion, listNotebooks, readonlySql, validateTargetUrl, type TargetConnection } from "./siyuan-api";
-import { transferAllData, transferDocuments, type TransferMode } from "./transfer-service";
+import { getSystemVersion, listNotebooks, validateTargetUrl, type TargetConnection } from "./siyuan-api";
+import { checkMirrorCompatibility, FullTransferVersionMismatch, transferAllData, transferDocuments, type TransferMode } from "./transfer-service";
 import { SettingUtils } from "./libs/setting-utils";
 import {
     ADOPT_FULL_CLONE_CONFIRMATION,
@@ -23,7 +23,7 @@ import {
     pairMirrorWorkspaces,
     resetMirrorPeer,
 } from "./mirror-storage";
-import { collectDescendantIds } from "./sync-adapters";
+import { getDocumentTreeIds } from "./sync-adapters";
 import { MirrorOperationError, type MirrorPairStatus } from "./mirror-types";
 import { migrateTransferModeSettings } from "./settings-migration";
 
@@ -620,10 +620,15 @@ export default class SiYuanLinker extends Plugin {
             const target = this.getTargetConnection();
             const status = await inspectMirrorPair(undefined, target);
             if (!isCurrentRequest()) return this.pairingStatus;
+            const issues = status.missingNotebooks?.map(({ side, id }) =>
+                (side === "source" ? this.i18n.localNotebookMissing : this.i18n.remoteNotebookMissing).replace("${id}", id));
+            let reasons = status.reasons;
+            if (issues?.length) reasons = issues;
+            else if (issues && !status.allowedNotebookIds.length) reasons = [this.i18n.noNotebookMappings];
             this.pairingStatus = {
                 ...status,
                 state: "ready",
-                reasons: status.reasons.map((reason) => this.sanitizeSensitiveText(reason)),
+                reasons: reasons.map((reason) => this.sanitizeSensitiveText(reason)),
             };
         } catch (error) {
             if (!isCurrentRequest()) return this.pairingStatus;
@@ -654,7 +659,11 @@ export default class SiYuanLinker extends Plugin {
             const target = this.getTargetConnection();
             showMessage(this.i18n.pairing, -1, "info");
             const result = await pairMirrorWorkspaces(undefined, target);
-            await this.refreshPairingStatus();
+            const status = await this.refreshPairingStatus();
+            if (!status.valid || status.reasons.length) {
+                showMessage(this.formatPairingStatus(status), 10000, status.valid ? "info" : "error");
+                return;
+            }
             showMessage(
                 this.i18n.pairingSucceeded
                     .replace("${pairId}", this.shortId(result.pairId))
@@ -729,11 +738,9 @@ export default class SiYuanLinker extends Plugin {
         this.setPairingActionsBusy(true);
         const status = await this.refreshPairingStatus();
         try {
-            showMessage(
-                status.state === "ready" && status.valid && !status.pending ? this.i18n.pairingVerified : this.pairingRequiredMessage(status),
-                status.state === "ready" && status.valid && !status.pending ? 6000 : -1,
-                status.state === "ready" && status.valid && !status.pending ? "info" : "error",
-            );
+            const ready = status.state === "ready" && status.valid && !status.pending;
+            const summary = status.reasons.length ? this.formatPairingStatus(status) : this.i18n.pairingVerified;
+            showMessage(ready ? summary : this.pairingRequiredMessage(status), ready ? 6000 : -1, ready ? "info" : "error");
         } finally {
             this.setPairingActionsBusy(false);
         }
@@ -748,19 +755,18 @@ export default class SiYuanLinker extends Plugin {
         if (element) element.textContent = this.formatPairingStatus(this.pairingStatus);
     }
 
+    public pairingStateLabel(status: MirrorPairStatus): string {
+        if (status.state === "loading") return this.i18n.pairingStateLoading;
+        if (status.state === "unknown") return this.i18n.pairingStateUnknown;
+        if (status.pending) return this.i18n.pairingStatePending;
+        if (status.valid) return status.missingNotebooks?.length ? this.i18n.pairingStatePartial : this.i18n.pairingStateValid;
+        if (status.missingNotebooks) return this.i18n.pairingStateNoMappings;
+        return status.sourceRecord || status.destinationRecord ? this.i18n.pairingStateMismatch : this.i18n.pairingStateNotPaired;
+    }
+
     private pairingStatusItems(status: MirrorPairStatus): string[] {
         const pairId = status.sourceRecord?.pairId ?? status.destinationRecord?.pairId;
-        const state = status.state === "loading"
-            ? this.i18n.pairingStateLoading
-            : status.state === "unknown"
-                ? this.i18n.pairingStateUnknown
-                : status.pending
-                    ? this.i18n.pairingStatePending
-                    : status.valid
-                        ? this.i18n.pairingStateValid
-                        : pairId
-                            ? this.i18n.pairingStateMismatch
-                            : this.i18n.pairingStateNotPaired;
+        const state = this.pairingStateLabel(status);
         const reasons = status.reasons.length
             ? status.reasons.map((reason) => this.sanitizeSensitiveText(reason)).join("; ")
             : this.i18n.none;
@@ -1037,15 +1043,22 @@ export default class SiYuanLinker extends Plugin {
     private async validateConnection() {
         try {
             const target = this.getTargetConnection();
+            const slot = this.selectedTarget;
+            const connection = this.targetConnection;
             showMessage(this.i18n.validating, 3000, "info");
             const [version, notebooks] = await Promise.all([getSystemVersion(target), listNotebooks(target)]);
-            showMessage(
-                this.i18n.connectionSucceededVersion
-                    .replace("${version}", version)
-                    .replace("${count}", String(notebooks.length)),
-                6000,
-                "info",
-            );
+            let details: string;
+            try {
+                const versions = await checkMirrorCompatibility(undefined, target);
+                details = this.i18n.mirrorReadCheckPassed.replace("${local}", versions.sourceVersion);
+                if (versions.sourceVersion !== versions.destinationVersion) details += " " + this.i18n.fullTransferNeedsSameVersion;
+            } catch (error) {
+                details = this.i18n.mirrorReadCheckFailed.replace("${reason}", this.safeErrorText(error));
+            }
+            if (connection !== this.targetConnection || slot !== this.selectedTarget) return;
+            const message = this.i18n.connectionSucceededVersion
+                .replace("${version}", version).replace("${count}", String(notebooks.length));
+            showMessage(`${message} ${details}`, 10000, "info");
             if (this.readConfiguredSecret(this.selectedTarget)) {
                 const legacyKey = this.selectedTarget === "1" ? "sykey" : "sykey2";
                 this.legacyTokens[this.selectedTarget] = "";
@@ -1103,18 +1116,13 @@ export default class SiYuanLinker extends Plugin {
                 // Silently narrowing the batch to the current note would report
                 // success while skipping children, so surface the failure and
                 // abort the whole transfer instead.
-                let descendants: string[];
                 try {
-                    const loc = await getDocumentLocation(this.currentDocId);
-                    const notebookId = assertNotebookId(loc.notebookId);
-                    const rows = await readonlySql(`SELECT id, parent_id, root_id, box, path, hpath FROM blocks WHERE type = 'd' AND box = '${notebookId}'`);
-                    descendants = collectDescendantIds(this.currentDocId, rows as unknown as Array<{ id: string; parent_id: string; root_id: string; box: string; path: string; hpath: string }>);
+                    docIds = await getDocumentTreeIds(this.currentDocId);
                 } catch (error) {
                     console.warn("Unable to enumerate descendants; aborting the tree transfer", error);
                     showMessage(this.i18n.descendantsEnumerateFailed, -1, "error");
                     return;
                 }
-                docIds = [...new Set([this.currentDocId, ...descendants])];
             }
             await this.runSelectiveTransfer(
                 docIds, undefined, this.getTargetConnection(), this.i18n.transferring,
@@ -1145,6 +1153,16 @@ export default class SiYuanLinker extends Plugin {
         }
     }
 
+    private reportFullTransferFailure(prefix: string, error: unknown) {
+        if (error instanceof FullTransferVersionMismatch) {
+            showMessage(this.i18n.fullTransferVersionBlocked
+                .replace("${source}", error.sourceVersion)
+                .replace("${destination}", error.destinationVersion), -1, "error");
+            return;
+        }
+        this.reportError(prefix, error);
+    }
+
     private async runPush() {
         const items = [
             `${this.i18n.effectiveSource}: ${this.i18n.localWorkspace}`,
@@ -1159,7 +1177,7 @@ export default class SiYuanLinker extends Plugin {
             await transferAllData(undefined, target);
             showMessage(this.i18n.transferCompleted, 6000, "info", this.i18n.transferAll);
         } catch (error) {
-            this.reportError(this.i18n.transferFailedPartial, error);
+            this.reportFullTransferFailure(this.i18n.transferFailedPartial, error);
         } finally {
             await this.refreshPairingStatus();
         }
@@ -1179,7 +1197,7 @@ export default class SiYuanLinker extends Plugin {
             await transferAllData(target, undefined);
             showMessage(this.i18n.pullCompleted, 6000, "info", this.i18n.pullAll);
         } catch (error) {
-            this.reportError(this.i18n.pullFailedPartial, error);
+            this.reportFullTransferFailure(this.i18n.pullFailedPartial, error);
         } finally {
             await this.refreshPairingStatus();
         }
