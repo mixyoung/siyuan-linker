@@ -126,9 +126,9 @@ Project repository: <https://github.com/mixyoung/siyuan-linker>
 
 ## Community and contact
 
-Scan the codes below to add the maintainer or join the SuperDev AI community on WeChat or Feishu. If the temporary WeChat group code has expired, add the maintainer first.
+Join the Fundev AI community by scanning the left QR code with WeChat or the right one with Feishu.
 
-![Add the maintainer or join the SuperDev AI community](asset/superdev-community-qr-codes.png)
+![Fundev AI community QR codes for WeChat (left) and Feishu (right)](https://raw.githubusercontent.com/mixyoung/fundev/main/docs/assets/fundev-community-qr.jpg)
 
 ## License
 

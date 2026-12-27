@@ -128,9 +128,9 @@ pnpm build
 
 ## 社区与联系
 
-可扫码添加好友，或加入 SuperDev AI 社区微信群、飞书群。微信群二维码有时效限制；如已失效，请先添加好友。
+欢迎参与 Fundev AI 技术交流。请用微信扫描左侧二维码，或用飞书扫描右侧二维码。
 
-![添加好友或加入 SuperDev AI 社区](asset/superdev-community-qr-codes.png)
+![Fundev AI 技术交流，左侧为微信二维码，右侧为飞书二维码](https://raw.githubusercontent.com/mixyoung/fundev/main/docs/assets/fundev-community-qr.jpg)
 
 ## License
 
