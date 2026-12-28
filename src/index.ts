@@ -191,7 +191,8 @@ export default class SiYuanLinker extends Plugin {
             });
         }
 
-        // ======================== 界面仅挂载 3 个自包含大板块，无多余外层分割线 ========================
+        // SiYuan places "column" actions in a 200px control column. Each
+        // self-contained section needs the SDK's full-width "row" layout.
         // 板块一：目标服务配置（科技蓝调大卡片）
         this.settingUtils.addItem({
             key: "secTargetServers",
@@ -199,7 +200,7 @@ export default class SiYuanLinker extends Plugin {
             type: "hint",
             title: "",
             description: "",
-            direction: "column",
+            direction: "row",
             createElement: () => this.createTargetServersSectionElement(),
         });
 
@@ -210,7 +211,7 @@ export default class SiYuanLinker extends Plugin {
             type: "hint",
             title: "",
             description: "",
-            direction: "column",
+            direction: "row",
             createElement: () => this.createSyncTransferSectionElement(),
         });
 
@@ -221,7 +222,7 @@ export default class SiYuanLinker extends Plugin {
             type: "hint",
             title: "",
             description: "",
-            direction: "column",
+            direction: "row",
             createElement: () => this.createGeneralSectionElement(),
         });
     }

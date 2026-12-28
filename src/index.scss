@@ -13,17 +13,24 @@
     font-weight: 500;
 }
 
-/* 彻底清除思源为设置项默认添加的底部横线与内边距 */
-label.b3-label:has(.siyuan-linker-section) {
-    border-bottom: none !important;
-    padding: 0 !important;
-    margin-bottom: 16px !important;
-    display: block !important;
-    background: transparent !important;
+/* Each section supplies its own heading. Hide only its empty SDK header. */
+.b3-label:has(> .fn__block > .siyuan-linker-section) {
+    border-bottom: 0;
+    padding: 0;
+    margin-bottom: 16px;
+
+    > .fn__block > .config-name:empty,
+    > .fn__block > .fn__hr {
+        display: none;
+    }
 }
 
 /* 大板块基础容器卡片 */
 .siyuan-linker-section {
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: normal;
     border-radius: 8px;
     padding: 16px;
     box-sizing: border-box;
@@ -31,6 +38,12 @@ label.b3-label:has(.siyuan-linker-section) {
     flex-direction: column;
     gap: 12px;
     transition: background 0.2s, border-color 0.2s;
+
+    .b3-button {
+        max-width: 100%;
+        height: auto;
+        white-space: normal;
+    }
 
     /* 板块一：目标服务配置（科技蓝调） */
     &--servers {
@@ -73,21 +86,18 @@ label.b3-label:has(.siyuan-linker-section) {
     }
 }
 
-/* 横向网格布局 */
+/* Follow the available dialog width, even on a wide desktop. */
 .siyuan-linker-grid-2col {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: 12px;
     width: 100%;
     box-sizing: border-box;
-
-    @media (max-width: 640px) {
-        grid-template-columns: 1fr;
-    }
 }
 
 /* 子功能卡片样式 */
 .siyuan-linker-card {
+    min-width: 0;
     background: var(--b3-theme-surface);
     border: 1px solid var(--b3-border-color);
     border-radius: 6px;
@@ -123,6 +133,9 @@ label.b3-label:has(.siyuan-linker-section) {
 
     &__header {
         display: flex;
+        flex-wrap: wrap;
+        min-height: 24px;
+        gap: 6px;
         align-items: center;
         justify-content: space-between;
         margin-bottom: 2px;

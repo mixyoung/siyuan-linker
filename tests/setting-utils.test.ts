@@ -2,6 +2,21 @@ import { describe, expect, it, vi } from "vitest";
 import { collectPassthroughData, mergeSettingsData } from "../src/libs/setting-data";
 import { SettingUtils } from "../src/libs/setting-utils";
 import { Setting } from "siyuan";
+import SiYuanLinker from "../src/index";
+
+vi.mock("../src/app.vue", () => ({ default: {} }));
+vi.mock("../src/index.scss", () => ({}));
+
+it("registers all three settings sections as full rows, outside SiYuan's 200px control column", () => {
+    const plugin = new SiYuanLinker({} as ConstructorParameters<typeof SiYuanLinker>[0]);
+    Object.assign(plugin, { i18n: {} });
+    const settings = plugin as unknown as {
+        setupSettings(): void;
+        setting: { items: Array<{ direction: string }> };
+    };
+    settings.setupSettings();
+    expect(settings.setting.items.map(item => item.direction)).toEqual(["row", "row", "row"]);
+});
 
 describe("settings legacy migration passthrough", () => {
     it("preserves unknown legacy tokens across unrelated setting saves", () => {
